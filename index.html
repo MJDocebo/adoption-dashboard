@@ -1,0 +1,3842 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"><meta name="glean-text-binding" content="yjs"><script data-glean-runtime="text-binding">
+(() => {
+  const runtimeKey = Symbol.for("glean.text-binding.runtime");
+  const connectionKey = Symbol.for("glean.text-binding.connection");
+  if (window.GleanText || window[runtimeKey]) return;
+
+  // Same page-level decision as the host: the Yjs editor owns the whole page only when
+  // collaborative text editing is on and bind-text wrote its marker.
+  if (
+    window.GleanBridge?.getParams?.().get("collab") !== "1" ||
+    !document.head?.querySelector('meta[name="glean-text-binding"][content="yjs"]')
+  )
+    return;
+
+  const collaboration = window.GleanBridge?.collaboration;
+  const state = { bound: false, connection: undefined };
+  window[runtimeKey] = state;
+
+  if (collaboration && typeof collaboration.connect === "function") {
+    let connection = collaboration[connectionKey];
+    if (!connection) {
+      const originalConnect = collaboration.connect;
+      connection = {
+        connected: false,
+        doc: undefined,
+        provider: undefined,
+        bridgedDocs: new WeakSet(),
+      };
+      collaboration.connect = function (doc, ...args) {
+        if (connection.connected) {
+          if (doc === connection.doc) return connection.provider;
+          if (!connection.bridgedDocs.has(doc)) {
+            const { Y } = collaboration;
+            const bridgeOrigin = Symbol("glean-text-doc-bridge");
+            const textDoc = connection.doc;
+            Y.applyUpdate(doc, Y.encodeStateAsUpdate(textDoc), bridgeOrigin);
+            Y.applyUpdate(textDoc, Y.encodeStateAsUpdate(doc), bridgeOrigin);
+            textDoc.on("update", (update, origin) => {
+              if (origin !== bridgeOrigin) {
+                Y.applyUpdate(doc, update, bridgeOrigin);
+              }
+            });
+            doc.on("update", (update, origin) => {
+              if (origin !== bridgeOrigin) {
+                Y.applyUpdate(textDoc, update, bridgeOrigin);
+              }
+            });
+            connection.bridgedDocs.add(doc);
+          }
+          return connection.provider;
+        }
+
+        const provider = Reflect.apply(originalConnect, this, [doc, ...args]);
+        connection.connected = true;
+        connection.doc = doc;
+        connection.provider = provider;
+        return provider;
+      };
+      Object.defineProperty(collaboration, connectionKey, {
+        value: connection,
+      });
+    }
+    state.connection = connection;
+  }
+
+  const start = () => {
+    if (state.bound) return;
+    state.bound = true;
+
+    const allFields = Array.from(
+      document.querySelectorAll("[data-glean-edit-id]"),
+    );
+
+    if (!collaboration || typeof collaboration.connect !== "function") return;
+
+    if (!state.connection?.connected) {
+      collaboration.connect(new collaboration.Y.Doc());
+    }
+
+    const { doc, provider } = state.connection;
+    if (!doc || !provider) return;
+
+    const { Y } = collaboration;
+    const text = doc.getMap("glean:text");
+    const textSource = doc.getMap("glean:textSource");
+    const localOrigin = Symbol("glean-text-input");
+    const seedOrigin = Symbol("glean-text-seed");
+    const editIdOf = (field) => field.getAttribute("data-glean-edit-id");
+    // The nearest non-empty data-glean-id, as comment anchors record it.
+    const stableHostIdOf = (field) => {
+      for (let node = field; node && node !== document.body; node = node.parentElement) {
+        const id = node.getAttribute("data-glean-id");
+        if (id) return id;
+      }
+      return undefined;
+    };
+    const boundIds = new Set();
+    const fields = allFields.filter((field) => {
+      const id = editIdOf(field);
+      if (
+        !id ||
+        boundIds.has(id) ||
+        field.closest(
+          "a, button, input, select, textarea, [data-skip-annotation]",
+        )
+      )
+        return false;
+      boundIds.add(id);
+      return true;
+    });
+    const leafFields = new Set(
+      fields.filter((field) => !field.querySelector("*")),
+    );
+    const isLeaf = (field) => leafFields.has(field);
+    let undoManager;
+
+    window.GleanText = { doc, provider };
+
+    const observedTexts = new WeakMap();
+    const safeBlockHtml = (html) => {
+      const template = document.createElement("template");
+      template.innerHTML = html;
+      const allowed = new Set(
+        "b strong i em u s mark small sub sup code span a br abbr cite q time kbd var del ins".split(
+          " ",
+        ),
+      );
+      for (const element of template.content.querySelectorAll("*")) {
+        if (!allowed.has(element.tagName.toLowerCase())) return undefined;
+        for (const attribute of [...element.attributes]) {
+          const name = attribute.name.toLowerCase();
+          if (name.startsWith("on")) return undefined;
+          if (name === "href" || name === "src") {
+            const value = attribute.value.trim();
+            if (value.startsWith("#")) continue;
+            try {
+              const protocol = new URL(value, document.baseURI).protocol;
+              if (!["http:", "https:", "mailto:"].includes(protocol))
+                return undefined;
+            } catch {
+              return undefined;
+            }
+          }
+        }
+      }
+      return template.innerHTML;
+    };
+    const sourceDefaults = new Map();
+    for (const field of fields) {
+      const id = editIdOf(field);
+      const value = isLeaf(field)
+        ? (field.textContent ?? "")
+        : safeBlockHtml(field.innerHTML);
+      if (value !== undefined) sourceDefaults.set(id, value);
+    }
+    const textOffset = (field, node, offset) => {
+      if (node !== field && !field.contains(node)) return undefined;
+      const range = document.createRange();
+      range.selectNodeContents(field);
+      range.setEnd(node, offset);
+      return range.toString().length;
+    };
+    const transformOffset = (offset, delta) => {
+      let oldPosition = 0;
+      let transformed = offset;
+      for (const operation of delta) {
+        if (typeof operation.retain === "number")
+          oldPosition += operation.retain;
+        if (typeof operation.insert === "string" && oldPosition <= offset) {
+          transformed += operation.insert.length;
+        }
+        if (typeof operation.delete === "number") {
+          if (oldPosition < offset) {
+            const removedBeforeOffset = Math.min(
+              operation.delete,
+              offset - oldPosition,
+            );
+            transformed -= removedBeforeOffset;
+          }
+          oldPosition += operation.delete;
+        }
+      }
+      return Math.max(0, transformed);
+    };
+    const isStaleField = (id) =>
+      sourceDefaults.has(id) &&
+      textSource.has(id) &&
+      textSource.get(id) !== sourceDefaults.get(id);
+    // A map key keeps one value, so editors that each create their own Y.Text
+    // for a field's first edit lose all but one container and the text typed
+    // into the rest. The seed is written under a client ID derived from the
+    // field, its default and the entry it replaces, so every editor writes the
+    // same Yjs items, which merge, and their edits land in one shared Y.Text.
+    // IDs in [2^52, 2^53) stay clear of random 32-bit client IDs.
+    const seedClientId = (key) => {
+      let h1 = 0xdeadbeef;
+      let h2 = 0x41c6ce57;
+      for (let i = 0; i < key.length; i++) {
+        const code = key.charCodeAt(i);
+        h1 = Math.imul(h1 ^ code, 2654435761);
+        h2 = Math.imul(h2 ^ code, 1597334677);
+      }
+      h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
+      h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+      h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
+      h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+      return ((h2 & 0xfffff) + 0x100000) * 2 ** 32 + (h1 >>> 0);
+    };
+    const seedField = (field, id, sourceDefault) => {
+      const replaced = [text, textSource].map((map) => {
+        const last = map._map.get(id)?.lastId;
+        return last ? [last.client, last.clock] : null;
+      });
+      const seed = new Y.Doc();
+      try {
+        seed.clientID = seedClientId(
+          JSON.stringify([id, isLeaf(field), sourceDefault, ...replaced]),
+        );
+        Y.applyUpdate(seed, Y.encodeStateAsUpdate(doc));
+        // The value and its source stamp travel as one update: a peer that saw
+        // the value without the stamp would still treat a stale field as stale
+        // and reseed over this one.
+        seed.transact(() => {
+          seed
+            .getMap("glean:text")
+            .set(id, isLeaf(field) ? new Y.Text(sourceDefault) : sourceDefault);
+          seed.getMap("glean:textSource").set(id, sourceDefault);
+        });
+        // Outside localOrigin so Undo reverts to the HTML baseline.
+        Y.applyUpdate(
+          doc,
+          Y.encodeStateAsUpdate(seed, Y.encodeStateVector(doc)),
+          seedOrigin,
+        );
+      } finally {
+        seed.destroy();
+      }
+    };
+    const renderField = (field) => {
+      const id = editIdOf(field);
+      const value = text.get(id);
+      if (value === undefined) return;
+      // A changed HTML default is not applied until an editor edits the field, so
+      // viewers keep the new default instead of the outdated stored text.
+      if (isStaleField(id)) return;
+      if (
+        isLeaf(field) &&
+        value instanceof Y.Text &&
+        field.textContent !== value.toString()
+      ) {
+        field.textContent = value.toString();
+      } else if (!isLeaf(field) && typeof value === "string") {
+        const safe = safeBlockHtml(value);
+        if (safe !== undefined && field.innerHTML !== safe)
+          field.innerHTML = safe;
+      }
+    };
+    const render = (onlyField, force = false) => {
+      for (const field of fields) {
+        if (onlyField && field !== onlyField) continue;
+        if (!force && field === document.activeElement) continue;
+        renderField(field);
+      }
+    };
+    const observeLeafText = (field) => {
+      const value = text.get(editIdOf(field));
+      const observed = observedTexts.get(field);
+      if (
+        !isLeaf(field) ||
+        !(value instanceof Y.Text) ||
+        observed?.value === value
+      )
+        return;
+      if (observed) observed.value.unobserve(observed.listener);
+      const listener = (event) => {
+        const id = editIdOf(field);
+        if (text.get(id) !== value || isStaleField(id)) return;
+        if (event.transaction.origin === localOrigin) return;
+        const next = value.toString();
+        if (field !== document.activeElement) {
+          field.textContent = next;
+          return;
+        }
+        const selection = document.getSelection();
+        const anchor =
+          selection?.anchorNode &&
+          textOffset(field, selection.anchorNode, selection.anchorOffset);
+        const focus =
+          selection?.focusNode &&
+          textOffset(field, selection.focusNode, selection.focusOffset);
+        if (anchor === undefined || focus === undefined) {
+          field.textContent = next;
+          return;
+        }
+        const anchorOffset = Math.min(
+          next.length,
+          transformOffset(anchor, event.delta),
+        );
+        const focusOffset = Math.min(
+          next.length,
+          transformOffset(focus, event.delta),
+        );
+        field.textContent = next;
+        const textNode =
+          field.firstChild ?? field.appendChild(document.createTextNode(""));
+        selection.setBaseAndExtent(
+          textNode,
+          anchorOffset,
+          textNode,
+          focusOffset,
+        );
+      };
+      observedTexts.set(field, { listener, value });
+      value.observe(listener);
+    };
+
+    const hasEditRole = () =>
+      provider.synced &&
+      ["owner", "editor"].includes(provider.connectionContext?.role) &&
+      provider.connectionContext?.canEdit === true;
+
+    const canEdit = () =>
+      hasEditRole() &&
+      document.documentElement.getAttribute(
+        "data-glean-html-annotation-mode",
+      ) === "true" &&
+      document.documentElement.getAttribute("data-glean-html-edit-tool") ===
+        "true";
+
+    const updateAccess = () => {
+      const editable = canEdit();
+      fields.forEach((field) => {
+        const id = editIdOf(field);
+        if (editable && sourceDefaults.has(id)) {
+          field.setAttribute("contenteditable", "plaintext-only");
+        } else {
+          if (field === document.activeElement && field instanceof HTMLElement)
+            field.blur();
+          field.removeAttribute("contenteditable");
+        }
+      });
+      presence?.schedule();
+    };
+
+    // Other editors' carets. The local selection is published to Yjs awareness
+    // as relative positions in the field's Y.Text, so it stays put under their
+    // edits, and is drawn into a fixed overlay while this user is in Edit mode.
+    const presence = (() => {
+      const awareness = provider.awareness;
+      if (!awareness) return;
+      const cursorKey = "glean:textCursor";
+      const fieldById = new Map(fields.map((field) => [editIdOf(field), field]));
+      let layer;
+      let frame;
+
+      const publish = () => {
+        const field = document.activeElement;
+        const selection = document.getSelection();
+        const context = provider.connectionContext;
+        let cursor = null;
+        if (canEdit() && context && isLeaf(field) && selection?.anchorNode) {
+          const value = text.get(editIdOf(field));
+          const anchor = textOffset(field, selection.anchorNode, selection.anchorOffset);
+          const head = textOffset(field, selection.focusNode, selection.focusOffset);
+          if (
+            value instanceof Y.Text &&
+            anchor !== undefined &&
+            head !== undefined &&
+            field.textContent === value.toString()
+          ) {
+            const at = (index) =>
+              Y.relativePositionToJSON(
+                Y.createRelativePositionFromTypeIndex(value, index),
+              );
+            cursor = {
+              id: editIdOf(field),
+              anchor: at(anchor),
+              head: at(head),
+              name: context.userName,
+              color: context.userColor,
+              // Lets the host's presence avatars scroll to this caret, revealing its stable host first when a
+              // viewer's page hides or has not rendered the field.
+              userId: context.userId,
+              hostId: stableHostIdOf(field),
+            };
+          }
+        }
+        const current = awareness.getLocalState()?.[cursorKey] ?? null;
+        if (JSON.stringify(current) !== JSON.stringify(cursor))
+          awareness.setLocalStateField(cursorKey, cursor);
+      };
+
+      // Leaf fields hold only text nodes, so a text index maps straight to one.
+      const pointAt = (field, index) => {
+        for (const node of field.childNodes) {
+          if (node.nodeType !== Node.TEXT_NODE) continue;
+          if (index <= node.length) return [node, index];
+          index -= node.length;
+        }
+        return [field, field.childNodes.length];
+      };
+      const indexOf = (value, position) => {
+        const absolute = Y.createAbsolutePositionFromRelativePosition(
+          Y.createRelativePositionFromJSON(position),
+          doc,
+        );
+        return absolute?.type === value ? absolute.index : undefined;
+      };
+      const ensureLayer = () => {
+        if (layer) return layer;
+        const host = document.createElement("div");
+        host.setAttribute("data-skip-annotation", "");
+        host.setAttribute("aria-hidden", "true");
+        host.style.cssText =
+          "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647";
+        const shadow = host.attachShadow({ mode: "open" });
+        shadow.innerHTML = `<style>
+          div { position: absolute; }
+          .selection { opacity: .2; }
+          .caret { width: 2px; }
+          .label { position: absolute; bottom: 100%; left: -1px; padding: 1px 4px;
+            border-radius: 3px; color: #fff; font: 11px/14px system-ui, sans-serif;
+            white-space: nowrap; }
+        </style>`;
+        layer = document.createElement("div");
+        layer.style.cssText = "position:absolute;inset:0";
+        shadow.append(layer);
+        document.body.append(host);
+        return layer;
+      };
+      const render = () => {
+        layer?.replaceChildren();
+        if (!canEdit()) return;
+        for (const [clientId, state] of awareness.getStates()) {
+          const cursor = state?.[cursorKey];
+          if (clientId === awareness.clientID || !cursor) continue;
+          try {
+            const field = fieldById.get(cursor.id);
+            const value = field && text.get(cursor.id);
+            if (!isLeaf(field) || !(value instanceof Y.Text)) continue;
+            const anchor = indexOf(value, cursor.anchor);
+            const head = indexOf(value, cursor.head);
+            if (anchor === undefined || head === undefined) continue;
+            // Carets inside scrolled or clipped containers stay inside them.
+            const clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+            for (let element = field.parentElement; element; element = element.parentElement) {
+              if (getComputedStyle(element).overflow === "visible") continue;
+              const rect = element.getBoundingClientRect();
+              clip.left = Math.max(clip.left, rect.left);
+              clip.top = Math.max(clip.top, rect.top);
+              clip.right = Math.min(clip.right, rect.right);
+              clip.bottom = Math.min(clip.bottom, rect.bottom);
+            }
+            // Peer-controlled: only ever assigned through backgroundColor, which
+            // rejects anything but a color, so it cannot add declarations or URLs.
+            const color = (typeof cursor.color === "string" && cursor.color) || "#2563eb";
+            const draw = (rect, className) => {
+              const left = Math.max(rect.left, clip.left);
+              const top = Math.max(rect.top, clip.top);
+              const right = Math.min(rect.right, clip.right);
+              const bottom = Math.min(rect.bottom, clip.bottom);
+              if (right <= left || bottom <= top) return;
+              const box = document.createElement("div");
+              box.className = className;
+              box.style.cssText = `left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px`;
+              box.style.backgroundColor = color;
+              ensureLayer().append(box);
+              return box;
+            };
+            const range = document.createRange();
+            range.setStart(...pointAt(field, Math.min(anchor, head)));
+            range.setEnd(...pointAt(field, Math.max(anchor, head)));
+            for (const rect of range.getClientRects()) draw(rect, "selection");
+            range.setStart(...pointAt(field, head));
+            range.collapse(true);
+            // An empty field has no text rect; stand at its start edge instead.
+            const at = range.getClientRects()[0] ?? field.getBoundingClientRect();
+            const marker = draw(
+              { left: at.left, top: at.top, right: at.left + 2, bottom: at.bottom },
+              "caret",
+            );
+            if (!marker) continue;
+            const label = document.createElement("span");
+            label.className = "label";
+            label.textContent = cursor.name || "Collaborator";
+            label.style.backgroundColor = color;
+            marker.append(label);
+          } catch {
+            // A peer's cursor may be malformed or refer to text that no longer exists.
+          }
+        }
+      };
+      const schedule = () => {
+        frame ??= requestAnimationFrame(() => {
+          frame = undefined;
+          publish();
+          render();
+        });
+      };
+      awareness.on("change", schedule);
+      for (const type of ["selectionchange", "focusin", "focusout", "scroll"])
+        document.addEventListener(type, schedule, true);
+      window.addEventListener("resize", schedule);
+      return { schedule };
+    })();
+
+    fields.forEach((field) => {
+      field.addEventListener("input", () => {
+        if (!canEdit()) return;
+        const id = editIdOf(field);
+        const next = isLeaf(field)
+          ? (field.textContent ?? "")
+          : safeBlockHtml(field.innerHTML);
+        if (next === undefined) {
+          render();
+          return;
+        }
+        const sourceDefault = sourceDefaults.get(id);
+        let current = text.get(id);
+        if (current === undefined || isStaleField(id)) {
+          if (next === sourceDefault) return;
+          if (sourceDefault !== undefined) {
+            seedField(field, id, sourceDefault);
+            current = text.get(id);
+          }
+        } else if (!textSource.has(id) && sourceDefault !== undefined) {
+          doc.transact(() => {
+            textSource.set(id, sourceDefault);
+          }, seedOrigin);
+        }
+        doc.transact(() => {
+          if (current === undefined) {
+            text.set(id, isLeaf(field) ? new Y.Text(next) : next);
+            return;
+          }
+          if (!isLeaf(field)) {
+            text.set(id, next);
+            return;
+          }
+          if (!(current instanceof Y.Text)) return;
+
+          const previous = current.toString();
+          let prefix = 0;
+          while (
+            prefix < previous.length &&
+            prefix < next.length &&
+            previous[prefix] === next[prefix]
+          ) {
+            prefix += 1;
+          }
+
+          let suffix = 0;
+          while (
+            suffix < previous.length - prefix &&
+            suffix < next.length - prefix &&
+            previous[previous.length - 1 - suffix] ===
+              next[next.length - 1 - suffix]
+          ) {
+            suffix += 1;
+          }
+
+          const removed = previous.length - prefix - suffix;
+          const inserted = next.slice(prefix, next.length - suffix);
+          if (removed > 0) current.delete(prefix, removed);
+          if (inserted.length > 0) current.insert(prefix, inserted);
+        }, localOrigin);
+      });
+      field.addEventListener("keydown", (event) => {
+        if (canEdit() && undoManager && (event.metaKey || event.ctrlKey)) {
+          const key = event.key.toLowerCase();
+          if (key === "z") {
+            event.preventDefault();
+            if (event.shiftKey) undoManager.redo();
+            else undoManager.undo();
+            return;
+          }
+          if (key === "y") {
+            event.preventDefault();
+            undoManager.redo();
+            return;
+          }
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          field.blur();
+        }
+      });
+      field.addEventListener("blur", () => render(field, true));
+      field.addEventListener("paste", (event) => {
+        if (!canEdit()) return;
+        event.preventDefault();
+        const value = event.clipboardData?.getData("text/plain") ?? "";
+        document.execCommand("insertText", false, value);
+      });
+    });
+
+    fields.forEach(observeLeafText);
+    text.observeDeep((_events, transaction) => {
+      fields.forEach(observeLeafText);
+      if (
+        transaction.origin !== localOrigin &&
+        transaction.origin !== seedOrigin
+      ) {
+        render(undefined, transaction.origin === undoManager);
+      }
+      presence?.schedule();
+    });
+    // Untouched fields render from HTML defaults and are seeded lazily on edit,
+    // so viewing an artifact never writes to Yjs or triggers a version bump.
+    const initialize = () => {
+      if (!provider.synced) return;
+      undoManager ??= new Y.UndoManager(text, {
+        trackedOrigins: new Set([localOrigin]),
+      });
+      render();
+    };
+    provider.on("sync", (synced) => {
+      if (synced) initialize();
+      updateAccess();
+    });
+    provider.on("connection-context", () => {
+      initialize();
+      updateAccess();
+    });
+
+    if (provider.synced) initialize();
+    updateAccess();
+    new MutationObserver(updateAccess).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: [
+        "data-glean-html-annotation-mode",
+        "data-glean-html-edit-tool",
+      ],
+    });
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
+})();
+</script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="glean-artifact-type" content="dashboards">
+  <title>Usage and Optimization</title>
+
+  <!-- Early OAuth2 Implicit Grant Return Handler (runs before UI renders) -->
+  <script>
+    (function handleOAuthReturn() {
+      try {
+        var hashStr = window.location.hash ? window.location.hash.substring(1) : '';
+        var searchStr = window.location.search ? window.location.search.substring(1) : '';
+        var hashParams = new URLSearchParams(hashStr);
+        var searchParams = new URLSearchParams(searchStr);
+
+        var accessToken = hashParams.get('access_token') || searchParams.get('access_token');
+        var error = hashParams.get('error') || searchParams.get('error');
+
+        if (!accessToken && !error) return;
+
+        var payload = {
+          type: 'docebo-oauth-return',
+          state: hashParams.get('state') || searchParams.get('state') || '',
+          access_token: accessToken || '',
+          expires_in: hashParams.get('expires_in') || searchParams.get('expires_in') || '',
+          error: error || '',
+          error_description: hashParams.get('error_description') || searchParams.get('error_description') || ''
+        };
+
+        // Strip sensitive token parameters from the address bar immediately
+        try {
+          var cleanParams = new URLSearchParams(searchStr);
+          ['access_token', 'token_type', 'expires_in', 'scope', 'state', 'error', 'error_description'].forEach(function (k) {
+            cleanParams.delete(k);
+          });
+          var cleanQuery = cleanParams.toString();
+          var cleanUrl = window.location.pathname + (cleanQuery ? '?' + cleanQuery : '');
+          window.history.replaceState(null, '', cleanUrl);
+        } catch (e) { /* ignore history errors */ }
+
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(payload, window.location.origin);
+          window.close();
+        } else {
+          window.__DOCEBO_OAUTH_ORPHAN__ = payload.error
+            ? ('Authorization returned an error: ' + (payload.error_description || payload.error))
+            : 'Authorization completed, but the original window is no longer open. You can close this tab and reconnect from the app.';
+        }
+      } catch (e) { /* ignore */ }
+    })();
+  </script>
+
+  <!-- Docebo Brand Typography (loads on GitHub Pages; falls back cleanly in offline/sandboxed hosts) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=Special+Gothic+Expanded+One&display=swap" rel="stylesheet">
+
+  <style>
+    :root {
+      /* Docebo Brand Palette */
+      --artifact-navy: #002B80;
+      --artifact-navy-deep: #070B34;
+      --artifact-navy-mid: #101759;
+      --artifact-violet: #7E2EE9;
+      --artifact-violet-bright: #B65CFF;
+      --artifact-pink: #FF5DD8;
+      --artifact-pink-soft: #F27FD5;
+      --artifact-green: #54FA77;
+      --artifact-stone: #E6DACB;
+      --artifact-bg-page: #F6F5F2;
+
+      /* Semantic Surfaces & Text */
+      --artifact-stage-bg: radial-gradient(circle at 78% 18%, #3B20B8 0%, #19197A 42%, #090C3E 82%, #050726 100%);
+      --artifact-surface-card: rgba(255, 255, 255, 0.08);
+      --artifact-surface-card-hover: rgba(255, 255, 255, 0.14);
+      --artifact-surface-border: rgba(255, 255, 255, 0.16);
+      --artifact-surface-border-strong: rgba(255, 255, 255, 0.36);
+      --artifact-surface-dark: #070B2B;
+      --artifact-text-on-dark: #FFFFFF;
+      --artifact-text-on-dark-muted: rgba(255, 255, 255, 0.72);
+      --artifact-text-on-dark-subtle: rgba(255, 255, 255, 0.54);
+      --artifact-text-on-light: #0A1633;
+      --artifact-text-on-light-muted: #4A5568;
+
+      /* Pillar Colors */
+      --artifact-pillar-content: #B955F2;
+      --artifact-pillar-engagement: #F07BD4;
+      --artifact-pillar-measurement: #3D7EFF;
+      --artifact-pillar-automation: #D8DCFF;
+
+      /* Status Colors */
+      --artifact-status-high-bg: #7E2EE9;
+      --artifact-status-high-fg: #FFFFFF;
+      --artifact-status-med-bg: #EAE4FF;
+      --artifact-status-med-fg: #1F1458;
+      --artifact-status-low-bg: rgba(255, 138, 128, 0.2);
+      --artifact-status-low-fg: #FFB3AB;
+      --artifact-bench-above: #54FA77;
+      --artifact-bench-par: #D8DCFF;
+      --artifact-bench-below: #FFB3AB;
+      --artifact-warn-amber: #FFD166;
+      --artifact-error-bg: rgba(255, 93, 120, 0.18);
+      --artifact-error-border: rgba(255, 93, 120, 0.55);
+      --artifact-error-fg: #FFD6DE;
+
+      /* Fonts */
+      --artifact-font-display: 'Special Gothic Expanded One', 'Arial Black', 'Segoe UI Black', Impact, sans-serif;
+      --artifact-font-ui: 'Figtree', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --artifact-font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+      /* Shadows & Radii */
+      --artifact-radius-stage: 20px;
+      --artifact-radius-card: 14px;
+      --artifact-radius-pill: 999px;
+      --artifact-shadow-stage: 0 24px 60px rgba(7, 11, 52, 0.28);
+      --artifact-shadow-cta: 0 10px 26px rgba(0, 0, 0, 0.24);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--artifact-bg-page);
+      color: var(--artifact-text-on-light);
+      font-family: var(--artifact-font-ui);
+      -webkit-font-smoothing: antialiased;
+      min-height: 100%;
+    }
+
+    body {
+      padding: 16px;
+    }
+
+    .app-shell {
+      max-width: 1240px;
+      margin: 0 auto;
+      position: relative;
+    }
+
+    /* Main Visual Stage (matches screenshot proportions & deep Docebo Navy/Violet aesthetic) */
+    .stage {
+      background: var(--artifact-stage-bg);
+      color: var(--artifact-text-on-dark);
+      border-radius: var(--artifact-radius-stage);
+      box-shadow: var(--artifact-shadow-stage);
+      min-height: 680px;
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Subtle ambient glow */
+    .stage::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(circle at 26% 52%, rgba(126, 46, 233, 0.24) 0%, transparent 52%),
+        radial-gradient(circle at 86% 85%, rgba(255, 93, 216, 0.14) 0%, transparent 45%);
+      pointer-events: none;
+    }
+
+    /* Top Bar inside Stage */
+    .stage-topbar {
+      position: relative;
+      z-index: 5;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 18px 28px 10px;
+      flex-wrap: wrap;
+    }
+
+    .brand-lockup {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--artifact-green);
+      box-shadow: 0 0 12px var(--artifact-green);
+      flex-shrink: 0;
+    }
+
+    .brand-dot.disconnected {
+      background: var(--artifact-stone);
+      box-shadow: none;
+    }
+
+    .brand-title {
+      font-family: var(--artifact-font-ui);
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      color: var(--artifact-text-on-dark);
+    }
+
+    .brand-badge {
+      font-family: var(--artifact-font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      padding: 3px 9px;
+      border-radius: var(--artifact-radius-pill);
+      background: var(--artifact-surface-card);
+      border: 1px solid var(--artifact-surface-border);
+      color: var(--artifact-text-on-dark-muted);
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .session-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: var(--artifact-radius-pill);
+      background: var(--artifact-surface-card);
+      border: 1px solid var(--artifact-surface-border);
+      color: var(--artifact-text-on-dark);
+      font-size: 12.5px;
+      font-weight: 500;
+    }
+
+    .session-pill .role-tag {
+      font-family: var(--artifact-font-mono);
+      font-size: 10.5px;
+      padding: 2px 7px;
+      border-radius: var(--artifact-radius-pill);
+      background: rgba(84, 250, 119, 0.16);
+      color: var(--artifact-green);
+      text-transform: uppercase;
+    }
+
+    .ghost-btn {
+      font-family: var(--artifact-font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 7px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--artifact-surface-border);
+      background: var(--artifact-surface-card);
+      color: var(--artifact-text-on-dark);
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease;
+    }
+
+    .ghost-btn:hover {
+      background: var(--artifact-surface-card-hover);
+      border-color: var(--artifact-surface-border-strong);
+    }
+
+    /* Info Tooltip */
+    .info-tip-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      vertical-align: middle;
+    }
+
+    .info-tip-btn {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 1px solid var(--artifact-surface-border-strong);
+      background: transparent;
+      color: var(--artifact-text-on-dark-muted);
+      font-family: var(--artifact-font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      margin-left: 6px;
+    }
+
+    .info-tip-btn:hover, .info-tip-btn:focus {
+      color: var(--artifact-text-on-dark);
+      border-color: var(--artifact-text-on-dark);
+      outline: none;
+    }
+
+    .info-tip-pop {
+      position: absolute;
+      bottom: calc(100% + 8px);
+      left: 50%;
+      transform: translateX(-50%);
+      width: 260px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--artifact-surface-dark);
+      border: 1px solid var(--artifact-surface-border-strong);
+      color: var(--artifact-text-on-dark);
+      font-family: var(--artifact-font-ui);
+      font-size: 12px;
+      line-height: 1.45;
+      font-weight: 400;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s ease;
+      z-index: 30;
+    }
+
+    .info-tip-wrap:hover .info-tip-pop,
+    .info-tip-wrap:focus-within .info-tip-pop {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    /* Stage Body: Split View */
+    .stage-body {
+      position: relative;
+      z-index: 3;
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(340px, 1.04fr) minmax(360px, 1fr);
+      gap: 24px;
+      padding: 12px 36px 36px;
+      align-items: center;
+    }
+
+    /* Connect View */
+    .connect-screen {
+      position: relative;
+      z-index: 4;
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 32px 44px;
+    }
+
+    .connect-card {
+      width: 100%;
+      max-width: 540px;
+      background: rgba(7, 11, 43, 0.62);
+      border: 1px solid var(--artifact-surface-border);
+      border-radius: 18px;
+      padding: 32px;
+      backdrop-filter: blur(14px);
+    }
+
+    .connect-eyebrow {
+      font-family: var(--artifact-font-mono);
+      font-size: 11.5px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--artifact-pink-soft);
+      margin-bottom: 10px;
+    }
+
+    .connect-heading {
+      font-family: var(--artifact-font-display);
+      font-size: 32px;
+      line-height: 1.08;
+      margin: 0 0 10px;
+      color: var(--artifact-text-on-dark);
+      letter-spacing: -0.01em;
+    }
+
+    .connect-sub {
+      font-size: 14.5px;
+      line-height: 1.5;
+      color: var(--artifact-text-on-dark-muted);
+      margin: 0 0 22px;
+    }
+
+    .field-group {
+      margin-bottom: 14px;
+    }
+
+    .field-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--artifact-text-on-dark-muted);
+      margin-bottom: 6px;
+    }
+
+    .field-input {
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--artifact-surface-border);
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--artifact-text-on-dark);
+      font-family: var(--artifact-font-ui);
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.16s ease, background 0.16s ease;
+    }
+
+    .field-input:focus {
+      border-color: var(--artifact-pink);
+      background: rgba(255, 255, 255, 0.11);
+    }
+
+    .field-input[readonly] {
+      opacity: 0.8;
+      cursor: default;
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .field-input.mono {
+      font-family: var(--artifact-font-mono);
+      font-size: 12.5px;
+    }
+
+    .primary-cta {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 13px 22px;
+      border-radius: 12px;
+      border: none;
+      background: var(--artifact-text-on-dark);
+      color: var(--artifact-navy);
+      font-family: var(--artifact-font-mono);
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: var(--artifact-shadow-cta);
+      transition: transform 0.15s ease, background 0.15s ease, opacity 0.15s ease;
+    }
+
+    .primary-cta:hover:not(:disabled) {
+      transform: translateY(-1px);
+      background: #F4F1FF;
+    }
+
+    .primary-cta:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .cta-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-top: 20px;
+    }
+
+    .link-toggle {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--artifact-text-on-dark-muted);
+      font-family: var(--artifact-font-ui);
+      font-size: 13px;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      cursor: pointer;
+    }
+
+    .link-toggle:hover {
+      color: var(--artifact-text-on-dark);
+    }
+
+    .alert-box {
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--artifact-error-bg);
+      border: 1px solid var(--artifact-error-border);
+      color: var(--artifact-error-fg);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* Loading Bar-to-Wheel Stage */
+    .loading-screen {
+      position: relative;
+      z-index: 4;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 12px 32px 36px;
+      gap: 14px;
+    }
+
+    .loading-canvas-wrap {
+      width: 100%;
+      max-width: 680px;
+      height: 410px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    #morphSvg {
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+    }
+
+    .loading-meta {
+      text-align: center;
+      max-width: 560px;
+    }
+
+    .loading-title {
+      font-family: var(--artifact-font-display);
+      font-size: 24px;
+      margin: 0 0 6px;
+      color: var(--artifact-text-on-dark);
+    }
+
+    .loading-status {
+      font-family: var(--artifact-font-mono);
+      font-size: 12.5px;
+      color: var(--artifact-text-on-dark-muted);
+      min-height: 20px;
+    }
+
+    .loading-progress-bar {
+      width: 320px;
+      max-width: 100%;
+      height: 4px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.14);
+      margin: 12px auto 0;
+      overflow: hidden;
+    }
+
+    .loading-progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 99px;
+      background: linear-gradient(90deg, var(--artifact-violet-bright), var(--artifact-pink), var(--artifact-green));
+      transition: width 0.22s ease;
+    }
+
+    /* Left Visual Column (Wheel + Metric Spotlight Card) */
+    .visual-col {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 540px;
+    }
+
+    .wheel-viewport {
+      width: 100%;
+      max-width: 540px;
+      aspect-ratio: 1 / 1;
+      position: relative;
+      transition: transform 0.65s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.45s ease;
+      transform-origin: center center;
+    }
+
+    .wheel-viewport.mode-area {
+      transform: translateX(-14%) scale(1.18);
+    }
+
+    .wheel-viewport.mode-metric {
+      opacity: 0.14;
+      transform: translateX(-12%) scale(1.08);
+      pointer-events: none;
+    }
+
+    #wheelSvg {
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+      user-select: none;
+    }
+
+    .wheel-rotator {
+      transition: transform 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+      transform-origin: 300px 300px;
+    }
+
+    .wheel-wedge {
+      cursor: pointer;
+      transition: opacity 0.32s ease, filter 0.22s ease, stroke-width 0.22s ease;
+    }
+
+    .wheel-wedge:hover {
+      filter: brightness(1.14);
+    }
+
+    .wheel-pillar-wedge {
+      cursor: pointer;
+      transition: opacity 0.32s ease, filter 0.22s ease;
+    }
+
+    .wheel-pillar-wedge:hover {
+      filter: brightness(1.08);
+    }
+
+    .wheel-dimmed {
+      opacity: 0.22 !important;
+    }
+
+    .wheel-selected-outline {
+      stroke: #FFFFFF !important;
+      stroke-width: 2.5px !important;
+      filter: drop-shadow(0 0 12px rgba(255, 255, 255, 0.35));
+    }
+
+    .wheel-label-group {
+      pointer-events: none;
+      transition: opacity 0.3s ease;
+    }
+
+    .wheel-label-title {
+      font-family: var(--artifact-font-ui);
+      font-size: 11px;
+      font-weight: 700;
+      fill: #FFFFFF;
+    }
+
+    .wheel-label-sub {
+      font-family: var(--artifact-font-ui);
+      font-size: 10px;
+      font-weight: 500;
+      fill: rgba(255, 255, 255, 0.76);
+    }
+
+    .pillar-label-text {
+      font-family: var(--artifact-font-ui);
+      font-size: 11px;
+      font-weight: 700;
+      pointer-events: none;
+    }
+
+    .center-hub-circle {
+      fill: var(--artifact-surface-dark);
+      stroke: rgba(255, 255, 255, 0.22);
+      stroke-width: 2;
+      cursor: pointer;
+      transition: stroke 0.2s ease;
+    }
+
+    .center-hub-circle:hover {
+      stroke: rgba(255, 255, 255, 0.6);
+    }
+
+    .center-hub-big {
+      font-family: var(--artifact-font-display);
+      fill: #FFFFFF;
+      text-anchor: middle;
+      pointer-events: none;
+    }
+
+    .center-hub-small {
+      font-family: var(--artifact-font-ui);
+      font-size: 12px;
+      font-weight: 500;
+      fill: rgba(255, 255, 255, 0.75);
+      text-anchor: middle;
+      pointer-events: none;
+    }
+
+    /* Metric Spotlight Glowing Card (Screenshot 4) */
+    .metric-spotlight {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 6;
+      animation: spotlightIn 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    @keyframes spotlightIn {
+      from { opacity: 0; transform: scale(0.94); }
+      to { opacity: 1; transform: scale(1); }
+    }
+
+    .spotlight-box {
+      position: relative;
+      width: 100%;
+      max-width: 470px;
+      min-height: 250px;
+      border-radius: 18px;
+      background: linear-gradient(135deg, #060928 0%, #15125A 58%, #34188B 100%);
+      padding: 32px 30px;
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      align-items: center;
+      gap: 16px;
+      box-shadow: 0 0 36px rgba(182, 92, 255, 0.45), inset 0 0 28px rgba(126, 46, 233, 0.28);
+      overflow: hidden;
+    }
+
+    .spotlight-border-svg {
+      position: absolute;
+      inset: -4px;
+      width: calc(100% + 8px);
+      height: calc(100% + 8px);
+      pointer-events: none;
+    }
+
+    .spotlight-rings {
+      position: absolute;
+      right: -32px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 240px;
+      height: 240px;
+      pointer-events: none;
+      opacity: 0.22;
+    }
+
+    .spotlight-name {
+      font-family: var(--artifact-font-display);
+      font-size: 28px;
+      line-height: 1.1;
+      color: var(--artifact-text-on-dark);
+      margin: 0 0 14px;
+      position: relative;
+      z-index: 2;
+    }
+
+    .spotlight-area-pill {
+      display: inline-block;
+      padding: 6px 12px;
+      border-radius: var(--artifact-radius-pill);
+      background: var(--artifact-status-med-bg);
+      color: var(--artifact-status-med-fg);
+      font-family: var(--artifact-font-ui);
+      font-size: 12px;
+      font-weight: 700;
+      position: relative;
+      z-index: 2;
+    }
+
+    .spotlight-source {
+      margin-top: 14px;
+      font-family: var(--artifact-font-mono);
+      font-size: 11px;
+      color: var(--artifact-text-on-dark-subtle);
+      position: relative;
+      z-index: 2;
+      word-break: break-word;
+    }
+
+    .spotlight-val {
+      font-family: var(--artifact-font-display);
+      font-size: 46px;
+      line-height: 1.05;
+      text-align: center;
+      position: relative;
+      z-index: 2;
+      color: var(--artifact-pink-soft);
+      word-break: break-word;
+    }
+
+    .spotlight-val.val-good { color: var(--artifact-green); }
+    .spotlight-val.val-mid { color: var(--artifact-warn-amber); }
+    .spotlight-val.val-low { color: var(--artifact-bench-below); }
+    .spotlight-val.val-long { font-size: 22px; font-family: var(--artifact-font-ui); font-weight: 800; }
+
+    /* Right Detail Column */
+    .detail-col {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    .breadcrumbs {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 13.5px;
+      color: var(--artifact-text-on-dark-muted);
+    }
+
+    .crumb-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--artifact-text-on-dark);
+      font-family: var(--artifact-font-ui);
+      font-size: 13.5px;
+      font-weight: 600;
+      text-decoration: underline;
+      text-underline-offset: 4px;
+      cursor: pointer;
+    }
+
+    .crumb-btn:hover {
+      color: var(--artifact-pink-soft);
+    }
+
+    .crumb-current {
+      font-weight: 600;
+      color: var(--artifact-text-on-dark);
+    }
+
+    .crumb-sep {
+      opacity: 0.5;
+    }
+
+    .detail-title {
+      font-family: var(--artifact-font-display);
+      font-size: 40px;
+      line-height: 1.04;
+      margin: 0;
+      color: var(--artifact-text-on-dark);
+      letter-spacing: -0.01em;
+    }
+
+    .detail-sub {
+      font-size: 15px;
+      line-height: 1.5;
+      color: var(--artifact-text-on-dark-muted);
+      margin: 0;
+    }
+
+    .detail-sub strong {
+      color: var(--artifact-text-on-dark);
+    }
+
+    /* Pillar 2x2 Grid (Overview) */
+    .pillar-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 4px;
+    }
+
+    .glass-card {
+      background: var(--artifact-surface-card);
+      border: 1px solid var(--artifact-surface-border);
+      border-radius: var(--artifact-radius-card);
+      padding: 15px 16px;
+      color: var(--artifact-text-on-dark);
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease, transform 0.16s ease;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      width: 100%;
+    }
+
+    .glass-card:hover {
+      background: var(--artifact-surface-card-hover);
+      border-color: var(--artifact-surface-border-strong);
+      transform: translateY(-1px);
+    }
+
+    .icon-tile {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: var(--artifact-surface-dark);
+    }
+
+    .icon-tile.light-ink { color: #FFFFFF; }
+
+    .card-text-col {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .card-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--artifact-text-on-dark);
+      margin: 0 0 2px;
+    }
+
+    .card-desc {
+      font-size: 12.5px;
+      color: var(--artifact-text-on-dark-muted);
+      margin: 0;
+      line-height: 1.38;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    /* Area Stack (Pillar Drill-down) */
+    .area-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .area-card-right {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+      flex-shrink: 0;
+      margin-left: 8px;
+    }
+
+    .level-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 4px 13px;
+      border-radius: var(--artifact-radius-pill);
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+
+    .level-pill.high {
+      background: var(--artifact-status-high-bg);
+      color: var(--artifact-status-high-fg);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+    }
+
+    .level-pill.medium {
+      background: var(--artifact-status-med-bg);
+      color: var(--artifact-status-med-fg);
+    }
+
+    .level-pill.low {
+      background: var(--artifact-status-low-bg);
+      color: var(--artifact-status-low-fg);
+      border: 1px solid rgba(255, 179, 171, 0.35);
+    }
+
+    .bench-label {
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .bench-label.above { color: var(--artifact-bench-above); }
+    .bench-label.par { color: var(--artifact-bench-par); }
+    .bench-label.below { color: var(--artifact-bench-below); }
+
+    .bench-legend {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--artifact-text-on-dark-muted);
+      margin-top: 2px;
+    }
+
+    .bench-dash {
+      width: 24px;
+      height: 0;
+      border-top: 2.5px dashed #FFFFFF;
+    }
+
+    /* Sub-metric 2-column grid (Area Drill-down) */
+    .metric-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 11px;
+    }
+
+    .metric-card {
+      justify-content: space-between;
+    }
+
+    .metric-card-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .metric-val-badge {
+      font-family: var(--artifact-font-ui);
+      font-size: 16px;
+      font-weight: 800;
+      text-align: right;
+      flex-shrink: 0;
+      max-width: 112px;
+      line-height: 1.2;
+      color: var(--artifact-text-on-dark);
+    }
+
+    .metric-val-badge.val-good { color: var(--artifact-green); }
+    .metric-val-badge.val-mid { color: var(--artifact-warn-amber); }
+    .metric-val-badge.val-low { color: var(--artifact-bench-below); }
+    .metric-val-badge.val-neutral { color: var(--artifact-text-on-dark); font-size: 13px; font-weight: 600; }
+
+    /* Resource Stack (Metric Drill-down) */
+    .resource-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .resource-icon-tile {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: #FFFFFF;
+      color: var(--artifact-navy);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .area-header-meta {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    /* Tall-Iframe Aware Floating Toast (positioned via IntersectionObserver) */
+    .viewport-sentinel {
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 1px;
+      pointer-events: none;
+    }
+
+    .toast-banner {
+      position: absolute;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 40;
+      background: var(--artifact-surface-dark);
+      color: var(--artifact-text-on-dark);
+      border: 1px solid var(--artifact-surface-border-strong);
+      border-radius: 12px;
+      padding: 10px 16px;
+      font-size: 13px;
+      font-weight: 500;
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.42);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      max-width: 90%;
+      transition: top 0.25s ease, opacity 0.22s ease;
+    }
+
+    /* Debug Diagnostic Panel (?debug=1 — NEVER prints tokens) */
+    .debug-panel {
+      margin-top: 14px;
+      border-radius: 14px;
+      background: #111526;
+      color: #E2E8F0;
+      border: 1px solid #2A3252;
+      padding: 16px 20px;
+      font-family: var(--artifact-font-mono);
+      font-size: 12px;
+    }
+
+    .debug-panel-title {
+      font-weight: 600;
+      color: var(--artifact-green);
+      margin: 0 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .debug-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 8px 16px;
+      margin-bottom: 12px;
+    }
+
+    .debug-log {
+      max-height: 180px;
+      overflow: auto;
+      background: rgba(0, 0, 0, 0.35);
+      border-radius: 8px;
+      padding: 10px;
+      line-height: 1.5;
+    }
+
+    @media screen and (max-width: 920px) {
+      .stage-body {
+        grid-template-columns: 1fr;
+        padding: 12px 20px 28px;
+      }
+      .visual-col {
+        min-height: 380px;
+      }
+      .wheel-viewport.mode-area {
+        transform: scale(1.04);
+      }
+      .detail-title {
+        font-size: 30px;
+      }
+    }
+
+    @media screen and (max-width: 580px) {
+      .pillar-grid, .metric-grid {
+        grid-template-columns: 1fr;
+      }
+      .spotlight-box {
+        grid-template-columns: 1fr;
+        text-align: center;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    /* Smart PDF Print Support */
+    @media print {
+      @page { size: auto !important; }
+
+      body {
+        margin: 0;
+        padding: 0.35in 0.45in;
+        background: #ffffff;
+        color: #0A1633;
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
+      }
+
+      .app-shell {
+        max-width: 100% !important;
+        width: 100% !important;
+      }
+
+      .stage {
+        box-shadow: none !important;
+        border: 1px solid #D0D5DD;
+        min-height: auto !important;
+      }
+
+      .ghost-btn, .toast-banner, .debug-panel, .interactive-only {
+        display: none !important;
+      }
+
+      .stage-body {
+        grid-template-columns: 1fr 1fr !important;
+        gap: 16px !important;
+      }
+
+      .glass-card {
+        break-inside: avoid;
+      }
+
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell" id="appShell" data-glean-id="app-shell">
+    <!-- Tall-iframe viewport band toast -->
+    <div id="toastBanner" class="toast-banner hidden" role="status" aria-live="polite" data-skip-annotation></div>
+
+    <div class="stage" id="mainStage" data-glean-id="main-stage">
+      <!-- Top Status Bar -->
+      <div class="stage-topbar" data-glean-id="stage-topbar">
+        <div class="brand-lockup">
+          <span class="brand-dot disconnected" id="connDot"></span>
+          <span class="brand-title" data-glean-edit-id="t-7a30a5e4">Usage and Optimization</span>
+          <span class="brand-badge" id="modeBadge" data-skip-annotation>Disconnected</span>
+        </div>
+        <div class="topbar-right" id="topbarRight" data-skip-annotation>
+          <span class="session-pill hidden" id="sessionPill"></span>
+          <button type="button" class="ghost-btn hidden" id="btnRefresh">Re-assess</button>
+          <button type="button" class="ghost-btn hidden" id="btnDisconnect">Disconnect</button>
+        </div>
+      </div>
+
+      <!-- Screen 1: Connect / Auth Screen -->
+      <div class="connect-screen" id="connectScreen" data-glean-id="connect-screen">
+        <div class="connect-card" data-glean-id="connect-card">
+          <div class="connect-eyebrow" data-glean-edit-id="t-3a8017f6">Superadmin Platform Assessment</div>
+          <h1 class="connect-heading" data-glean-edit-id="t-4f2c840e">Your platform optimization</h1>
+          <p class="connect-sub" id="connectSub" data-skip-annotation>Connect to your Docebo platform to score 16 optimization areas across Content Strategy, User Engagement, Learning Measurement, and Automations &amp; Integrations.</p>
+
+          <div class="field-group">
+            <div class="field-label">
+              <span data-glean-edit-id="t-47df3402">Platform URL</span>
+              <span class="info-tip-wrap">
+                <button type="button" class="info-tip-btn" aria-label="Platform URL info">i</button>
+                <span class="info-tip-pop" data-glean-edit-id="t-872ee3d2">Detected automatically from the parent Docebo frame when embedded via an External Link page, or from ?platform=. HTTPS origins only.</span>
+              </span>
+            </div>
+            <input type="url" id="inputPlatform" class="field-input" placeholder="https://yourtenant.docebosaas.com" autocomplete="off" spellcheck="false">
+          </div>
+
+          <div class="field-group" id="clientIdGroup">
+            <div class="field-label">
+              <span data-glean-edit-id="t-40dd0ba1">OAuth2 Client ID</span>
+              <span class="info-tip-wrap">
+                <button type="button" class="info-tip-btn" aria-label="OAuth Client ID info">i</button>
+                <span class="info-tip-pop" data-glean-edit-id="t-d3b582a2">Pass ?client_id=&lt;id&gt; in your Docebo External Link URL so Superadmins connect in one click. Uses Implicit grant with no client secret.</span>
+              </span>
+            </div>
+            <input type="text" id="inputClientId" class="field-input mono" placeholder="docebo-oauth-client-id" autocomplete="off" spellcheck="false">
+          </div>
+
+          <div class="field-group hidden" id="manualTokenGroup">
+            <div class="field-label">
+              <span data-glean-edit-id="t-3c82f95e">Access Token (in-memory only)</span>
+              <span class="info-tip-wrap">
+                <button type="button" class="info-tip-btn" aria-label="Manual token info">i</button>
+                <span class="info-tip-pop" data-glean-edit-id="t-2fc4947e">Kept in memory only and never saved to localStorage. Requires a Superadmin (godadmin) token with api scope.</span>
+              </span>
+            </div>
+            <input type="password" id="inputManualToken" class="field-input mono" placeholder="Paste Bearer access token" autocomplete="off" spellcheck="false">
+          </div>
+
+          <div class="cta-row">
+            <button type="button" class="primary-cta" id="btnConnect">Connect to Docebo</button>
+            <button type="button" class="ghost-btn" id="btnDemo">Preview Demo</button>
+            <button type="button" class="link-toggle" id="btnToggleAuthMode">Paste a token instead</button>
+          </div>
+
+          <div class="alert-box hidden" id="connectAlert" role="alert" data-skip-annotation></div>
+        </div>
+      </div>
+
+      <!-- Screen 2: Bar-Chart-to-Wheel Loading Animation -->
+      <div class="loading-screen hidden" id="loadingScreen" data-glean-id="loading-screen">
+        <div class="loading-canvas-wrap">
+          <svg id="morphSvg" viewBox="0 0 600 400" aria-label="Collecting platform optimization metrics"></svg>
+        </div>
+        <div class="loading-meta">
+          <h2 class="loading-title" id="loadingTitle" data-skip-annotation>Assessing your Docebo platform</h2>
+          <div class="loading-status" id="loadingStatus" data-skip-annotation>Preparing API calls...</div>
+          <div class="loading-progress-bar">
+            <div class="loading-progress-fill" id="loadingProgressFill"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Screen 3: Interactive Optimization Wheel & Drill-Down Panels -->
+      <div class="stage-body hidden" id="dashboardScreen" data-glean-id="dashboard-screen">
+        <div class="visual-col" data-glean-id="wheel-column">
+          <div class="wheel-viewport" id="wheelViewport">
+            <svg id="wheelSvg" viewBox="0 0 600 600" role="img" aria-label="Platform optimization wheel"></svg>
+          </div>
+          <div class="metric-spotlight hidden" id="metricSpotlight" data-glean-id="metric-spotlight" data-skip-annotation></div>
+        </div>
+
+        <div class="detail-col" id="detailCol" data-glean-id="detail-column" data-skip-annotation></div>
+      </div>
+    </div>
+
+    <!-- Optional ?debug=1 Diagnostic Panel (strictly never prints access tokens) -->
+    <div class="debug-panel hidden" id="debugPanel" data-glean-id="debug-panel" data-skip-annotation>
+      <div class="debug-panel-title">
+        <span>Diagnostics (?debug=1) — Token redacted</span>
+        <span id="debugTimestamp"></span>
+      </div>
+      <div class="debug-grid" id="debugMeta"></div>
+      <div class="debug-log" id="debugLog"></div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* =========================================================================
+         1. CONFIGURATION, ENVIRONMENT DETECTION & IN-MEMORY STATE
+         ========================================================================= */
+      var urlParams = new URLSearchParams(window.location.search);
+      var isFramed = (function () {
+        try { return window.self !== window.top; } catch (e) { return true; }
+      })();
+      var debugEnabled = urlParams.get('debug') === '1';
+
+      function parseHttpsOrigin(raw) {
+        if (!raw || typeof raw !== 'string') return '';
+        try {
+          var u = new URL(raw.trim());
+          if (u.protocol !== 'https:') return '';
+          return u.origin;
+        } catch (e) {
+          return '';
+        }
+      }
+
+      var parentOrigin = '';
+      if (isFramed && window.location.ancestorOrigins && window.location.ancestorOrigins.length > 0) {
+        parentOrigin = parseHttpsOrigin(window.location.ancestorOrigins[0]);
+      }
+      var paramPlatform = parseHttpsOrigin(urlParams.get('platform') || '');
+      var paramClientId = (urlParams.get('client_id') || '').trim();
+      var detectedPlatform = parentOrigin || paramPlatform;
+      var platformLocked = Boolean(parentOrigin);
+      var isDoceboContext = Boolean(isFramed || paramPlatform);
+
+      // Access token lives ONLY in this closure (never localStorage / sessionStorage / exports)
+      var accessToken = '';
+      var authMode = 'oauth'; // 'oauth' | 'manual'
+      var isDemoMode = false;
+      var sessionUser = null;
+      var activePlatformOrigin = detectedPlatform;
+      var pendingOAuthState = '';
+      var popupPollTimer = null;
+      var debugEvents = [];
+
+      // Current Navigation State
+      var navState = {
+        view: 'overview', // 'overview' | 'pillar' | 'area' | 'metric'
+        pillarId: null,
+        areaId: null,
+        metricId: null
+      };
+
+      // Live Assessment Data (populated after API run or Demo)
+      var assessmentData = null;
+
+      /* =========================================================================
+         2. OPTIMIZATION FRAMEWORK TAXONOMY (4 PILLARS x 16 AREAS)
+         ========================================================================= */
+      var PILLARS = [
+        {
+          id: 'content-strategy',
+          name: 'Content Strategy',
+          question: 'Can learners find the right content and pathway?',
+          color: '#B955F2',
+          colorDim: 'rgba(185, 85, 242, 0.45)',
+          ink: '#FFFFFF',
+          icon: 'doc',
+          startAngle: -90 // Top-Right quadrant (-90 to 0 deg)
+        },
+        {
+          id: 'user-engagement',
+          name: 'User Engagement',
+          question: 'Does the platform feel easy, engaging, and branded?',
+          color: '#F07BD4',
+          colorDim: 'rgba(240, 123, 212, 0.45)',
+          ink: '#070B2B',
+          icon: 'user',
+          startAngle: 0 // Bottom-Right quadrant (0 to 90 deg)
+        },
+        {
+          id: 'learning-measurement',
+          name: 'Learning Measurement',
+          question: 'Can you clearly see adoption, outcomes, and value?',
+          color: '#3D7EFF',
+          colorDim: 'rgba(61, 126, 255, 0.45)',
+          ink: '#FFFFFF',
+          icon: 'chart',
+          startAngle: 90 // Bottom-Left quadrant (90 to 180 deg)
+        },
+        {
+          id: 'automations-integrations',
+          name: 'Automations & Integrations',
+          question: 'Is the experience scalable, connected, and proactive?',
+          color: '#D8DCFF',
+          colorDim: 'rgba(216, 220, 255, 0.45)',
+          ink: '#070B2B',
+          icon: 'puzzle',
+          startAngle: 180 // Top-Left quadrant (180 to 270 deg)
+        }
+      ];
+
+      // Benchmark average level (0.35 = Low, 0.68 = Medium, 1.0 = High)
+      var AREAS_DEF = [
+        // Content Strategy
+        {
+          id: 'content-organization',
+          pillarId: 'content-strategy',
+          name: 'Content Organization',
+          benchmark: 'Medium',
+          icon: 'layers',
+          adminPath: '/learn/catalog',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083840-Creating-and-managing-course-catalogs',
+          apiLabel: 'GET /learn/v1/catalog_content/internal/preview, /learningplan/v1/learningplans'
+        },
+        {
+          id: 'content-mix',
+          pillarId: 'content-strategy',
+          name: 'Content mix',
+          benchmark: 'Medium',
+          icon: 'grid',
+          adminPath: '/course/manage',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083660-Managing-courses',
+          apiLabel: 'GET /learn/v1/courses, /share/v1/admin/assets'
+        },
+        {
+          id: 'interactive-content',
+          pillarId: 'content-strategy',
+          name: 'Interactive content',
+          benchmark: 'Low',
+          icon: 'spark',
+          adminPath: '/learn/repository',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/22017806044946-Creating-and-managing-Creator-lessons',
+          apiLabel: 'GET /manage/v1/site/bootstrap (Creator & AI Roleplay flags)'
+        },
+        {
+          id: 'collaborative-content',
+          pillarId: 'content-strategy',
+          name: 'Collaborative content',
+          benchmark: 'Medium',
+          icon: 'users',
+          adminPath: '/share/channels',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124779-Creating-and-managing-channels',
+          apiLabel: 'GET /share/v1/admin/channels, /manage/v1/site/bootstrap'
+        },
+        // User Engagement
+        {
+          id: 'access-navigation',
+          pillarId: 'user-engagement',
+          name: 'Access & navigation',
+          benchmark: 'Medium',
+          icon: 'compass',
+          adminPath: '/pages/admin/manage-menus',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020081140-Managing-custom-menus',
+          apiLabel: 'GET /manage/v1/site/bootstrap, /pages/v1/menus'
+        },
+        {
+          id: 'interface-branding',
+          pillarId: 'user-engagement',
+          name: 'Interface & branding',
+          benchmark: 'Medium',
+          icon: 'brush',
+          adminPath: '/pages/admin/branding',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124659-Configuring-the-branding-look-and-feel-of-your-platform',
+          apiLabel: 'GET /visual-experience-engine/v1/branding, /pages/v1/pages'
+        },
+        {
+          id: 'certification-recognition',
+          pillarId: 'user-engagement',
+          name: 'Certification & recognition',
+          benchmark: 'Medium',
+          icon: 'ribbon',
+          adminPath: '/learn/certifications',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083820-Managing-certifications-and-retraining',
+          apiLabel: 'GET /learn/v1/certification, /share/v1/gamification/badges'
+        },
+        {
+          id: 'personalized-experience',
+          pillarId: 'user-engagement',
+          name: 'Personalized experience',
+          benchmark: 'Medium',
+          icon: 'star',
+          adminPath: '/pages/admin/manage-pages',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020081160-Managing-widget-pages',
+          apiLabel: 'GET /manage/v1/multidomain, /pages/v1/pages, /manage/v1/user_fields'
+        },
+        // Learning Measurement
+        {
+          id: 'ease-of-report-access',
+          pillarId: 'learning-measurement',
+          name: 'Ease of report access',
+          benchmark: 'Medium',
+          icon: 'report',
+          adminPath: '/analytics/reports',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126499-Creating-and-managing-custom-reports',
+          apiLabel: 'GET /analytics/v1/reports, /analytics/v1/custom-report-types/active'
+        },
+        {
+          id: 'evaluation-signals',
+          pillarId: 'learning-measurement',
+          name: 'Evaluation signals',
+          benchmark: 'Medium',
+          icon: 'pulse',
+          adminPath: '/analytics/reports',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124919-Managing-surveys',
+          apiLabel: 'GET /learn/v1/enrollments, /report/v1/report'
+        },
+        {
+          id: 'impact-assessment',
+          pillarId: 'learning-measurement',
+          name: 'Impact assessment',
+          benchmark: 'Low',
+          icon: 'target',
+          adminPath: '/skills/manage',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020128559-Learning-Evaluation-Overview',
+          apiLabel: 'GET /skill/v1/skillgroups, /manage/v1/site/bootstrap'
+        },
+        {
+          id: 'roi',
+          pillarId: 'learning-measurement',
+          name: 'ROI',
+          benchmark: 'Low',
+          icon: 'trend',
+          adminPath: '/analytics/dashboards',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/12231370602130-The-Usage-dashboard',
+          apiLabel: 'GET /analytics/v1/reports, /manage/v1/site/bootstrap'
+        },
+        // Automations & Integrations
+        {
+          id: 'notifications',
+          pillarId: 'automations-integrations',
+          name: 'Notifications',
+          benchmark: 'Medium',
+          icon: 'bell',
+          adminPath: '/notifications/manage',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126259-Configuring-notifications',
+          apiLabel: 'GET /notifications/v1/notifications'
+        },
+        {
+          id: 'audience-enrollment',
+          pillarId: 'automations-integrations',
+          name: 'Audience & enrollment',
+          benchmark: 'Medium',
+          icon: 'branch',
+          adminPath: '/manage/groups',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020084100-Managing-groups',
+          apiLabel: 'GET /manage/v1/group, /manage/v1/enrollment_rules'
+        },
+        {
+          id: 'ai-agents',
+          pillarId: 'automations-integrations',
+          name: 'AI Agents',
+          benchmark: 'Low',
+          icon: 'bot',
+          adminPath: '/ai/agents',
+          helpUrl: 'https://help.docebo.com/hc/en-us/articles/31318530800786-AI-credit-system-overview',
+          apiLabel: 'GET /manage/v1/site/bootstrap (AI capabilities)'
+        },
+        {
+          id: 'integration-apis',
+          pillarId: 'automations-integrations',
+          name: 'Integration & APIs',
+          benchmark: 'Medium',
+          icon: 'plug',
+          adminPath: '/manage/webhooks',
+          helpUrl: 'https://developer.docebo.com/docs/creating-and-managing-webhooks',
+          apiLabel: 'GET /notifications/v1/webhooks, /manage/v1/contentpartners'
+        }
+      ];
+
+      var LEVEL_SCORE = { Low: 1, Medium: 2, High: 3 };
+      var LEVEL_RATIO = { Low: 0.36, Medium: 0.68, High: 1.0 };
+
+      function getStageForPillar(areas) {
+        var avg = areas.reduce(function (s, a) { return s + LEVEL_SCORE[a.level]; }, 0) / areas.length;
+        if (avg >= 2.5) return { name: 'Evangelism', stageNum: 4 };
+        if (avg >= 2.0) return { name: 'Realization', stageNum: 3 };
+        if (avg >= 1.5) return { name: 'Adoption', stageNum: 2 };
+        return { name: 'Activation', stageNum: 1 };
+      }
+
+      function compareBenchmark(level, benchmark) {
+        var diff = LEVEL_SCORE[level] - LEVEL_SCORE[benchmark];
+        if (diff > 0) return { cls: 'above', symbol: '↑', text: 'Above benchmark' };
+        if (diff < 0) return { cls: 'below', symbol: '↓', text: 'Below benchmark' };
+        return { cls: 'par', symbol: '=', text: 'On par with benchmark' };
+      }
+
+      /* =========================================================================
+         3. ICONS (Clean inline SVGs)
+         ========================================================================= */
+      function getIconSvg(name, size) {
+        var s = size || 18;
+        var paths = {
+          doc: '<rect x="5" y="3" width="14" height="18" rx="2"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="9" y1="12" x2="15" y2="12"/><line x1="9" y1="16" x2="12" y2="16"/>',
+          user: '<circle cx="12" cy="8" r="4"/><path d="M5 20c0-3.5 3.1-6 7-6s7 2.5 7 6"/>',
+          chart: '<path d="M4 19h16"/><path d="M4 5v14"/><path d="M7 14l4-4 3 3 5-6"/>',
+          puzzle: '<path d="M10 4h4v2a2 2 0 1 0 4 0V4h2v6h-2a2 2 0 1 0 0 4h2v6h-6v-2a2 2 0 1 0-4 0v2H4v-6h2a2 2 0 1 0 0-4H4V4h6z"/>',
+          compass: '<circle cx="12" cy="12" r="9"/><polygon points="15.5,8.5 13.5,13.5 8.5,15.5 10.5,10.5"/>',
+          brush: '<path d="M18.5 3.5a2.1 2.1 0 0 1 3 3L11 17l-4 1 1-4L18.5 3.5z"/><path d="M5 20c1.5 0 2.5-.8 2.5-2"/>',
+          ribbon: '<circle cx="12" cy="9" r="5"/><path d="M9 13.5L7.5 21l4.5-2.2 4.5 2.2-1.5-7.5"/>',
+          star: '<polygon points="12,3 14.9,8.9 21.4,9.8 16.7,14.4 17.8,20.8 12,17.8 6.2,20.8 7.3,14.4 2.6,9.8 9.1,8.9"/>',
+          layers: '<polygon points="12,3 21,8 12,13 3,8"/><polyline points="3,13 12,18 21,13"/><polyline points="3,17 12,22 21,17"/>',
+          grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+          spark: '<path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/>',
+          users: '<circle cx="9" cy="8" r="3.5"/><path d="M3 19c0-3 2.7-5 6-5s6 2 6 5"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.5c2.2.4 4 2 4 4.5"/>',
+          report: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 15v-3"/><path d="M12 15V9"/><path d="M16 15v-5"/>',
+          pulse: '<polyline points="3,12 7,12 10,5 14,19 17,12 21,12"/>',
+          target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/>',
+          trend: '<polyline points="3,17 9,11 13,15 21,7"/><polyline points="15,7 21,7 21,13"/>',
+          bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M10 20a2 2 0 0 0 4 0"/>',
+          branch: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2.5c0 2 2 3 6 3s6-1 6-3V8.5"/><line x1="12" y1="14" x2="12" y2="15.5"/>',
+          bot: '<rect x="4" y="7" width="16" height="12" rx="3"/><line x1="12" y1="3" x2="12" y2="7"/><circle cx="9" cy="13" r="1.3"/><circle cx="15" cy="13" r="1.3"/>',
+          plug: '<path d="M9 3v5"/><path d="M15 3v5"/><path d="M6 8h12v3a6 6 0 0 1-12 0V8z"/><line x1="12" y1="17" x2="12" y2="21"/>',
+          play: '<polygon points="8,5 19,12 8,19"/>',
+          external: '<path d="M14 4h6v6"/><path d="M10 14L20 4"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'
+        };
+        return '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + (paths[name] || paths.doc) + '</svg>';
+      }
+
+      /* =========================================================================
+         4. TALL-IFRAME AWARE TOAST & NAVIGATION HELPERS
+         ========================================================================= */
+      var visibleTopOffset = 20;
+      var toastTimer = null;
+
+      function initViewportBandObserver() {
+        var shell = document.getElementById('appShell');
+        if (!shell || typeof IntersectionObserver === 'undefined') return;
+        // Place lightweight sentinel bands across the shell to find the top-most visible band in tall iframes
+        var bandCount = 6;
+        var sentinels = [];
+        for (var i = 0; i < bandCount; i++) {
+          var s = document.createElement('div');
+          s.className = 'viewport-sentinel';
+          s.style.top = Math.round((i / bandCount) * 100) + '%';
+          s.dataset.bandIndex = String(i);
+          shell.appendChild(s);
+          sentinels.push({ el: s, visible: false });
+        }
+        var obs = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            var idx = Number(entry.target.dataset.bandIndex);
+            if (!isNaN(idx) && sentinels[idx]) sentinels[idx].visible = entry.isIntersecting;
+          });
+          var firstVis = sentinels.find(function (x) { return x.visible; });
+          if (firstVis) {
+            visibleTopOffset = Math.max(16, firstVis.el.offsetTop + 16);
+          }
+        }, { threshold: 0 });
+        sentinels.forEach(function (x) { obs.observe(x.el); });
+      }
+
+      function showToast(message) {
+        var el = document.getElementById('toastBanner');
+        if (!el) return;
+        el.textContent = message;
+        el.style.top = visibleTopOffset + 'px';
+        el.classList.remove('hidden');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          el.classList.add('hidden');
+        }, 4200);
+      }
+
+      function openDoceboUrl(pathOrUrl) {
+        var targetUrl = pathOrUrl;
+        if (pathOrUrl.indexOf('http') !== 0) {
+          if (!activePlatformOrigin) {
+            showToast('Connect to a Docebo platform to open admin pages directly.');
+            return;
+          }
+          targetUrl = activePlatformOrigin + pathOrUrl;
+        }
+        var isDoceboAdminLink = activePlatformOrigin && targetUrl.indexOf(activePlatformOrigin) === 0;
+        if (isFramed && isDoceboAdminLink) {
+          try {
+            window.top.location.href = targetUrl;
+            return;
+          } catch (e) {
+            window.open(targetUrl, '_blank', 'noopener,noreferrer');
+            return;
+          }
+        }
+        window.open(targetUrl, '_blank', 'noopener,noreferrer');
+      }
+
+      function logDebug(msg) {
+        var ts = new Date().toISOString().slice(11, 19);
+        debugEvents.push('[' + ts + '] ' + msg);
+        if (debugEvents.length > 80) debugEvents.shift();
+        renderDebugPanel();
+      }
+
+      function renderDebugPanel() {
+        if (!debugEnabled) return;
+        var panel = document.getElementById('debugPanel');
+        panel.classList.remove('hidden');
+        document.getElementById('debugTimestamp').textContent = new Date().toLocaleTimeString();
+        document.getElementById('debugMeta').innerHTML =
+          '<div>Framed: ' + (isFramed ? 'Yes' : 'No') + '</div>' +
+          '<div>Parent Origin: ' + escapeHtml(parentOrigin || 'none') + '</div>' +
+          '<div>Platform: ' + escapeHtml(activePlatformOrigin || 'unset') + '</div>' +
+          '<div>Client ID: ' + escapeHtml(paramClientId ? 'set' : 'unset') + '</div>' +
+          '<div>Token Present: ' + (accessToken ? 'Yes (redacted)' : 'No') + '</div>' +
+          '<div>User Level: ' + escapeHtml(sessionUser ? sessionUser.level : 'n/a') + '</div>';
+        var logEl = document.getElementById('debugLog');
+        logEl.innerHTML = debugEvents.map(function (line) { return '<div>' + escapeHtml(line) + '</div>'; }).join('');
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      function escapeHtml(str) {
+        return String(str == null ? '' : str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      /* =========================================================================
+         5. OAUTH2 IMPLICIT GRANT POPUP FLOW & SESSION CHECK
+         ========================================================================= */
+      function generateRandomHex(byteLen) {
+        var arr = new Uint8Array(byteLen);
+        window.crypto.getRandomValues(arr);
+        return Array.from(arr, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+      }
+
+      function startOAuthPopup() {
+        clearConnectAlert();
+        var platform = parseHttpsOrigin(document.getElementById('inputPlatform').value);
+        var clientId = document.getElementById('inputClientId').value.trim();
+
+        if (!platform) {
+          showConnectAlert('Enter a valid HTTPS Docebo Platform URL (for example, https://yourtenant.docebosaas.com).');
+          return;
+        }
+        if (!clientId) {
+          showConnectAlert('Enter your Docebo OAuth2 Client ID, or switch to "Paste a token instead".');
+          return;
+        }
+
+        activePlatformOrigin = platform;
+        pendingOAuthState = generateRandomHex(16);
+
+        var redirectUri = window.location.origin + window.location.pathname;
+        var authUrl = platform + '/oauth2/authorize?' +
+          'client_id=' + encodeURIComponent(clientId) +
+          '&response_type=token' +
+          '&scope=api' +
+          '&redirect_uri=' + encodeURIComponent(redirectUri) +
+          '&state=' + encodeURIComponent(pendingOAuthState);
+
+        var w = Math.min(900, (window.screen.availWidth || 1024) - 40);
+        var h = Math.min(640, (window.screen.availHeight || 768) - 40);
+        var left = Math.max(0, Math.round((window.screenX || 0) + ((window.outerWidth || w) - w) / 2));
+        var top = Math.max(0, Math.round((window.screenY || 0) + ((window.outerHeight || h) - h) / 2));
+
+        logDebug('Opening OAuth2 Implicit popup to ' + platform + '/oauth2/authorize');
+        var popup = window.open(
+          authUrl,
+          'docebo_oauth_popup',
+          'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top + ',menubar=no,toolbar=no,location=yes,status=no,resizable=yes,scrollbars=yes'
+        );
+
+        if (!popup) {
+          showConnectAlert('Popup was blocked by the browser. Allow popups for this page and try again, or use "Paste a token instead".');
+          return;
+        }
+
+        setConnectBusy(true);
+        if (popupPollTimer) clearInterval(popupPollTimer);
+        popupPollTimer = setInterval(function () {
+          if (popup.closed) {
+            clearInterval(popupPollTimer);
+            popupPollTimer = null;
+            if (!accessToken) {
+              setConnectBusy(false);
+              logDebug('OAuth popup closed before token received');
+            }
+          }
+        }, 400);
+      }
+
+      window.addEventListener('message', function (event) {
+        if (event.origin !== window.location.origin) return;
+        var data = event.data;
+        if (!data || data.type !== 'docebo-oauth-return') return;
+
+        if (popupPollTimer) {
+          clearInterval(popupPollTimer);
+          popupPollTimer = null;
+        }
+
+        if (!pendingOAuthState || data.state !== pendingOAuthState) {
+          setConnectBusy(false);
+          logDebug('OAuth state mismatch rejected');
+          showConnectAlert('Authorization state verification failed. Please try connecting again.');
+          return;
+        }
+        pendingOAuthState = '';
+
+        if (data.error || !data.access_token) {
+          setConnectBusy(false);
+          logDebug('OAuth error: ' + (data.error || 'missing token'));
+          showConnectAlert('Docebo authorization failed: ' + (data.error_description || data.error || 'No access token returned.'));
+          return;
+        }
+
+        logDebug('OAuth token received (stored in memory only)');
+        handleTokenAcquired(data.access_token);
+      });
+
+      function startManualConnect() {
+        clearConnectAlert();
+        var platform = parseHttpsOrigin(document.getElementById('inputPlatform').value);
+        var token = document.getElementById('inputManualToken').value.trim().replace(/^Bearer\s+/i, '');
+        if (!platform) {
+          showConnectAlert('Enter a valid HTTPS Docebo Platform URL.');
+          return;
+        }
+        if (!token) {
+          showConnectAlert('Paste a valid Docebo access token.');
+          return;
+        }
+        activePlatformOrigin = platform;
+        document.getElementById('inputManualToken').value = '';
+        logDebug('Manual token entered (stored in memory only)');
+        handleTokenAcquired(token);
+      }
+
+      async function apiGet(path) {
+        var url = activePlatformOrigin + path;
+        var res = await fetch(url, {
+          method: 'GET',
+          headers: {
+            'Authorization': 'Bearer ' + accessToken,
+            'Accept': 'application/json'
+          }
+        });
+        logDebug('GET ' + path + ' -> ' + res.status);
+        if (res.status === 401) {
+          var err401 = new Error('UNAUTHORIZED');
+          err401.code = 401;
+          throw err401;
+        }
+        if (!res.ok) {
+          var err = new Error('HTTP ' + res.status);
+          err.code = res.status;
+          throw err;
+        }
+        return await res.json();
+      }
+
+      async function handleTokenAcquired(token) {
+        accessToken = token;
+        isDemoMode = false;
+        setConnectBusy(true);
+
+        try {
+          var sess = await apiGet('/manage/v1/user/session');
+          var d = (sess && sess.data) || sess || {};
+          var username = d.username || d.userid || d.email || 'Signed-in Admin';
+          var level = (d.user_level || d.level || '').toLowerCase();
+
+          // Admin-only enforcement: target users are Superadmins (godadmin)
+          if (level === 'user' || (level && level !== 'godadmin')) {
+            disconnectClean('This app is restricted to Docebo Superadmins. Your account (' + username + ') has user level "' + level + '".');
+            return;
+          }
+
+          // Lightweight admin read probe to confirm Superadmin API access
+          try {
+            await apiGet('/manage/v1/group?page_size=1');
+          } catch (probeErr) {
+            if (probeErr.code === 401) {
+              disconnectClean('Your session token expired or was rejected (401). Please reconnect.');
+              return;
+            }
+            if (probeErr.code === 403) {
+              disconnectClean('Access denied (403). A Superadmin account with API permissions is required to assess this platform.');
+              return;
+            }
+          }
+
+          sessionUser = { username: username, level: level || 'godadmin' };
+          updateHeaderSession();
+          setConnectBusy(false);
+          runLiveAssessment();
+        } catch (err) {
+          if (err.code === 401) {
+            disconnectClean('The access token was rejected (401 Unauthorized). Please reconnect.');
+          } else {
+            disconnectClean('Could not verify session on ' + activePlatformOrigin + ' (' + err.message + '). Check CORS or your Platform URL.');
+          }
+        }
+      }
+
+      function disconnectClean(alertMsg) {
+        accessToken = '';
+        sessionUser = null;
+        isDemoMode = false;
+        assessmentData = null;
+        setConnectBusy(false);
+        updateHeaderSession();
+        showScreen('connect');
+        if (alertMsg) showConnectAlert(alertMsg);
+        logDebug('Disconnected cleanly');
+      }
+
+      function updateHeaderSession() {
+        var dot = document.getElementById('connDot');
+        var badge = document.getElementById('modeBadge');
+        var pill = document.getElementById('sessionPill');
+        var btnRef = document.getElementById('btnRefresh');
+        var btnDis = document.getElementById('btnDisconnect');
+
+        if (isDemoMode) {
+          dot.classList.remove('disconnected');
+          badge.textContent = 'Demo Mode';
+          pill.innerHTML = '<span>Sample Tenant</span><span class="role-tag">Demo</span>';
+          pill.classList.remove('hidden');
+          btnRef.classList.remove('hidden');
+          btnDis.classList.remove('hidden');
+          btnDis.textContent = 'Exit Demo';
+        } else if (sessionUser && accessToken) {
+          dot.classList.remove('disconnected');
+          badge.textContent = activePlatformOrigin.replace(/^https:\/\//, '');
+          pill.innerHTML = '<span>' + escapeHtml(sessionUser.username) + '</span><span class="role-tag">Superadmin</span>';
+          pill.classList.remove('hidden');
+          btnRef.classList.remove('hidden');
+          btnDis.classList.remove('hidden');
+          btnDis.textContent = 'Disconnect';
+        } else {
+          dot.classList.add('disconnected');
+          badge.textContent = isDoceboContext ? 'Embedded' : 'Standalone';
+          pill.classList.add('hidden');
+          btnRef.classList.add('hidden');
+          btnDis.classList.add('hidden');
+        }
+        renderDebugPanel();
+      }
+
+      /* =========================================================================
+         6. LIVE DOCEBO API ASSESSMENT ENGINE (16 AREAS)
+         ========================================================================= */
+      function extractCount(json) {
+        if (!json) return 0;
+        var d = json.data || json;
+        if (typeof d.total_count === 'number') return d.total_count;
+        if (typeof d.count === 'number') return d.count;
+        if (Array.isArray(d.items)) return d.items.length;
+        if (Array.isArray(d)) return d.length;
+        return 0;
+      }
+
+      function extractItems(json) {
+        if (!json) return [];
+        var d = json.data || json;
+        if (Array.isArray(d.items)) return d.items;
+        if (Array.isArray(d)) return d;
+        return [];
+      }
+
+      async function safeGet(cache, path) {
+        if (cache[path] !== undefined) return cache[path];
+        try {
+          var res = await apiGet(path);
+          cache[path] = { ok: true, data: res };
+        } catch (err) {
+          if (err.code === 401) throw err;
+          cache[path] = { ok: false, error: err.message, code: err.code };
+        }
+        return cache[path];
+      }
+
+      function scoreBand(score0to100) {
+        if (score0to100 >= 70) return 'High';
+        if (score0to100 >= 38) return 'Medium';
+        return 'Low';
+      }
+
+      async function assessAreaLive(areaDef, cache) {
+        var bootRes = await safeGet(cache, '/manage/v1/site/bootstrap');
+        var boot = (bootRes.ok && bootRes.data && (bootRes.data.data || bootRes.data)) || {};
+        var apps = boot.active_apps || boot.apps || {};
+        var appsStr = JSON.stringify(apps).toLowerCase();
+
+        function hasApp(keyword) {
+          return appsStr.indexOf(keyword.toLowerCase()) !== -1;
+        }
+
+        var metrics = [];
+        var score = 20;
+
+        switch (areaDef.id) {
+          case 'content-organization': {
+            var catRes = await safeGet(cache, '/learn/v1/catalog_content/internal/preview?page_size=50');
+            var lpRes = await safeGet(cache, '/learningplan/v1/learningplans?page_size=50');
+            var catCount = catRes.ok ? extractCount(catRes.data) : null;
+            var lpItems = lpRes.ok ? extractItems(lpRes.data).filter(function (x) { return x.type !== 2; }) : [];
+            var lpCount = lpRes.ok ? (lpItems.length || extractCount(lpRes.data)) : null;
+            var langs = Array.isArray(boot.languages) ? boot.languages.length : (boot.active_languages ? Object.keys(boot.active_languages).length : 1);
+
+            score = (catCount > 2 ? 38 : catCount > 0 ? 20 : 0) + (lpCount > 2 ? 36 : lpCount > 0 ? 18 : 0) + (langs > 1 ? 26 : 8);
+            metrics = [
+              { id: 'catalogs', name: 'Catalogs', value: catCount !== null ? String(catCount) : 'N/A', tone: catCount > 2 ? 'good' : catCount > 0 ? 'mid' : 'low', source: 'GET /learn/v1/catalog_content/internal/preview', adminPath: '/learn/catalog', helpUrl: areaDef.helpUrl },
+              { id: 'learning-plans', name: 'Learning Plans', value: lpCount !== null ? String(lpCount) : 'N/A', tone: lpCount > 2 ? 'good' : lpCount > 0 ? 'mid' : 'low', source: 'GET /learningplan/v1/learningplans', adminPath: '/learningplan/manage', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083800-Creating-and-managing-learning-plans' },
+              { id: 'multilingual', name: 'Multilingual', value: langs > 1 ? (langs + ' languages') : 'Single', tone: langs > 1 ? 'good' : 'mid', source: 'GET /manage/v1/site/bootstrap', adminPath: '/manage/localization', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020084000-Managing-languages-with-the-Localization-Tool' }
+            ];
+            break;
+          }
+
+          case 'content-mix': {
+            var courseRes = await safeGet(cache, '/learn/v1/courses?page_size=100');
+            var assetRes = await safeGet(cache, '/share/v1/admin/assets?page_size=10');
+            var courses = courseRes.ok ? extractItems(courseRes.data) : [];
+            var elearning = courses.filter(function (c) { return (c.course_type || c.type) === 'elearning'; }).length;
+            var ilt = courses.filter(function (c) { var t = c.course_type || c.type; return t === 'classroom' || t === 'ilt'; }).length;
+            var assets = assetRes.ok ? extractCount(assetRes.data) : null;
+
+            score = (elearning > 5 ? 35 : elearning > 0 ? 18 : 0) + (ilt > 0 ? 35 : 0) + (assets > 0 ? 30 : 0);
+            metrics = [
+              { id: 'elearning', name: 'E-Learning / SCORM', value: courseRes.ok ? String(elearning) : 'N/A', tone: elearning > 5 ? 'good' : elearning > 0 ? 'mid' : 'low', source: 'GET /learn/v1/courses', adminPath: '/course/manage', helpUrl: areaDef.helpUrl },
+              { id: 'ilt', name: 'ILT / VILT Courses', value: courseRes.ok ? String(ilt) : 'N/A', tone: ilt > 0 ? 'good' : 'low', source: 'GET /learn/v1/courses', adminPath: '/course/manage', helpUrl: 'https://help.docebo.com/hc/en-us/articles/4429112584978-Creating-and-managing-ILT-and-VILT-courses' },
+              { id: 'assets', name: 'Coach & Share Assets', value: assets !== null ? String(assets) : 'Not active', tone: assets > 5 ? 'good' : assets > 0 ? 'mid' : 'low', source: 'GET /share/v1/admin/assets', adminPath: '/share/assets', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124759-Managing-informal-learning-assets' }
+            ];
+            break;
+          }
+
+          case 'interactive-content': {
+            var hasCreator = hasApp('creator') || hasApp('authoring');
+            var hasRoleplay = hasApp('roleplay') || hasApp('simulation');
+            score = (hasCreator ? 45 : 10) + (hasRoleplay ? 40 : 0);
+            metrics = [
+              { id: 'role-play', name: 'AI Role Play', value: hasRoleplay ? 'Enabled' : 'No', tone: hasRoleplay ? 'good' : 'low', source: 'GET /manage/v1/site/bootstrap', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/27383354359058-Using-AI-roleplay-in-Creator' },
+              { id: 'creator-games', name: 'Creator Games', value: hasCreator ? 'Available' : 'No', tone: hasCreator ? 'mid' : 'low', source: 'No lesson-block API; checked Creator app', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/26032328516114-Editing-lessons-with-the-Creator-tool' },
+              { id: 'code-blocks', name: 'Code Blocks', value: hasCreator ? 'Check Creator' : 'No', tone: hasCreator ? 'neutral' : 'low', source: 'No public API — inspect in Creator', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/26032328516114-Editing-lessons-with-the-Creator-tool' },
+              { id: 'podcasts', name: 'Audio / Podcasts', value: hasCreator ? 'Check Creator' : 'No', tone: hasCreator ? 'neutral' : 'low', source: 'No public API — inspect in Creator', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/22017806044946-Creating-and-managing-Creator-lessons' }
+            ];
+            break;
+          }
+
+          case 'collaborative-content': {
+            var chRes = await safeGet(cache, '/share/v1/admin/channels?page_size=50');
+            if (!chRes.ok) chRes = await safeGet(cache, '/manage/v1/channels?page_size=50');
+            var chCount = chRes.ok ? extractCount(chRes.data) : 0;
+            var hasComm = hasApp('communit');
+            score = (chCount > 3 ? 55 : chCount > 0 ? 35 : 0) + (hasComm ? 45 : 0);
+            metrics = [
+              { id: 'channels', name: 'Channels', value: chRes.ok ? String(chCount) : 'N/A', tone: chCount > 3 ? 'good' : chCount > 0 ? 'mid' : 'low', source: 'GET /share/v1/admin/channels', adminPath: '/share/channels', helpUrl: areaDef.helpUrl },
+              { id: 'communities', name: 'Communities', value: hasComm ? 'Yes' : 'No', tone: hasComm ? 'good' : 'low', source: 'GET /manage/v1/site/bootstrap', adminPath: '/communities', helpUrl: 'https://help.docebo.com/hc/en-us/categories/1500001425922-Communities-and-social-learning' }
+            ];
+            break;
+          }
+
+          case 'access-navigation': {
+            var menuRes = await safeGet(cache, '/pages/v1/menus?page_size=50');
+            var menuCount = menuRes.ok ? extractCount(menuRes.data) : 0;
+            var ssoLabel = hasApp('saml') ? 'SAML 2.0' : hasApp('openid') || hasApp('oidc') ? 'OIDC' : hasApp('okta') ? 'Okta' : hasApp('auth0') ? 'Auth0' : (boot.sso ? 'Enabled' : 'None detected');
+            var hasSso = ssoLabel !== 'None detected';
+            var hasMobile = hasApp('mobile') || Boolean(boot.mobile_app);
+            var hasCompanion = hasApp('companion');
+
+            score = (hasSso ? 32 : 0) + (menuCount > 1 ? 26 : 12) + (hasMobile ? 22 : 10) + (hasCompanion ? 20 : 0);
+            metrics = [
+              { id: 'sso', name: 'SSO', value: ssoLabel, tone: hasSso ? 'good' : 'low', source: 'GET /manage/v1/site/bootstrap', adminPath: '/pages/admin/sso', helpUrl: 'https://help.docebo.com/hc/en-us/sections/360005441820-Single-Sign-On-SSO' },
+              { id: 'general-nav', name: 'Custom Menus', value: menuRes.ok ? String(menuCount) : 'N/A', tone: menuCount > 2 ? 'good' : menuCount > 0 ? 'mid' : 'low', source: 'GET /pages/v1/menus', adminPath: '/pages/admin/manage-menus', helpUrl: areaDef.helpUrl },
+              { id: 'mobile-exp', name: 'Mobile Experience', value: hasMobile ? 'Mobile App' : 'Responsive', tone: hasMobile ? 'good' : 'mid', source: 'GET /manage/v1/site/bootstrap', adminPath: '/pages/admin/mobile', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020127999-Managing-the-Go-Learn-mobile-app' },
+              { id: 'companion', name: 'Docebo Companion', value: hasCompanion ? 'Yes' : 'No', tone: hasCompanion ? 'good' : 'low', source: 'GET /manage/v1/site/bootstrap', adminPath: '/pages/admin/companion', helpUrl: 'https://help.docebo.com/hc/en-us/articles/33181993176210' }
+            ];
+            break;
+          }
+
+          case 'interface-branding': {
+            var brandRes = await safeGet(cache, '/visual-experience-engine/v1/branding');
+            var pagesRes = await safeGet(cache, '/pages/v1/pages?page_size=50');
+            var bData = (brandRes.ok && brandRes.data && (brandRes.data.data || brandRes.data)) || boot.branding_elements || {};
+            var bStr = JSON.stringify(bData);
+            var hasCustomCss = Boolean((bData.custom_css && String(bData.custom_css).trim()) || bStr.indexOf('custom_css') !== -1 && bStr.length > 400);
+            var hasLogo = Boolean(bData.logo || (bData.header && bData.header.logo) || (bData.signin && bData.signin.logo));
+            var pageCount = pagesRes.ok ? extractCount(pagesRes.data) : 0;
+
+            score = (hasLogo ? 35 : 15) + (pageCount > 2 ? 35 : pageCount > 0 ? 20 : 0) + (hasCustomCss ? 30 : 10);
+            metrics = [
+              { id: 'signin-branding', name: 'Sign-in & Logo', value: hasLogo ? 'Branded' : 'Default', tone: hasLogo ? 'good' : 'mid', source: 'GET /visual-experience-engine/v1/branding', adminPath: '/pages/admin/branding', helpUrl: areaDef.helpUrl },
+              { id: 'widget-pages', name: 'Custom Widget Pages', value: pagesRes.ok ? String(pageCount) : 'N/A', tone: pageCount > 3 ? 'good' : pageCount > 0 ? 'mid' : 'low', source: 'GET /pages/v1/pages', adminPath: '/pages/admin/manage-pages', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020081160-Managing-widget-pages' },
+              { id: 'custom-css', name: 'Custom Styles (CSS)', value: hasCustomCss ? 'Yes' : 'No', tone: hasCustomCss ? 'good' : 'mid', source: 'GET /visual-experience-engine/v1/branding', adminPath: '/pages/admin/branding', helpUrl: areaDef.helpUrl }
+            ];
+            break;
+          }
+
+          case 'certification-recognition': {
+            var certRes = await safeGet(cache, '/learn/v1/certification?page_size=50');
+            var lpRes2 = await safeGet(cache, '/learningplan/v1/learningplans?page_size=50');
+            var badgeRes = await safeGet(cache, '/share/v1/gamification/badges?page_size=50');
+            var legacyCerts = certRes.ok ? extractCount(certRes.data) : 0;
+            var newCerts = lpRes2.ok ? extractItems(lpRes2.data).filter(function (x) { return x.type === 2; }).length : 0;
+            var totalCerts = legacyCerts + newCerts;
+            var badges = badgeRes.ok ? extractCount(badgeRes.data) : 0;
+            var hasGam = badges > 0 || hasApp('gamification');
+
+            score = (totalCerts > 0 ? 45 : 0) + (hasGam ? 30 : 0) + (badges > 3 ? 25 : badges > 0 ? 15 : 0);
+            metrics = [
+              { id: 'certifications', name: 'Certifications', value: String(totalCerts), tone: totalCerts > 0 ? 'good' : 'low', source: 'GET /learn/v1/certification + LP type:2', adminPath: '/learn/certifications', helpUrl: areaDef.helpUrl },
+              { id: 'gamification', name: 'Gamification App', value: hasGam ? 'Active' : 'No', tone: hasGam ? 'good' : 'low', source: 'GET /manage/v1/site/bootstrap', adminPath: '/share/gamification', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020125679-Activating-and-managing-the-Gamification-app' },
+              { id: 'badges', name: 'Badges Configured', value: badgeRes.ok ? String(badges) : 'N/A', tone: badges > 3 ? 'good' : badges > 0 ? 'mid' : 'low', source: 'GET /share/v1/gamification/badges', adminPath: '/share/gamification', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020125679-Activating-and-managing-the-Gamification-app' }
+            ];
+            break;
+          }
+
+          case 'personalized-experience': {
+            var mdRes = await safeGet(cache, '/manage/v1/multidomain?page_size=50');
+            var ufRes = await safeGet(cache, '/manage/v1/user_fields?page_size=50');
+            var pRes = await safeGet(cache, '/pages/v1/pages?page_size=50');
+            var domains = mdRes.ok ? extractCount(mdRes.data) : 0;
+            var uFields = ufRes.ok ? extractCount(ufRes.data) : 0;
+            var pages = pRes.ok ? extractCount(pRes.data) : 0;
+
+            score = (domains > 0 ? 35 : 10) + (uFields > 3 ? 35 : uFields > 0 ? 20 : 0) + (pages > 2 ? 30 : 10);
+            metrics = [
+              { id: 'multidomain', name: 'Extended Enterprise', value: domains > 0 ? (domains + ' domains') : 'Single domain', tone: domains > 0 ? 'good' : 'mid', source: 'GET /manage/v1/multidomain', adminPath: '/manage/multidomain', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126339-Managing-the-Extended-Enterprise-app' },
+              { id: 'user-fields', name: 'User Additional Fields', value: ufRes.ok ? String(uFields) : 'N/A', tone: uFields > 3 ? 'good' : uFields > 0 ? 'mid' : 'low', source: 'GET /manage/v1/user_fields', adminPath: '/manage/user-fields', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020084040-Creating-and-managing-user-additional-fields' },
+              { id: 'personalized-pages', name: 'Targeted Pages', value: pRes.ok ? String(pages) : 'N/A', tone: pages > 3 ? 'good' : pages > 0 ? 'mid' : 'low', source: 'GET /pages/v1/pages', adminPath: '/pages/admin/manage-pages', helpUrl: areaDef.helpUrl }
+            ];
+            break;
+          }
+
+          case 'ease-of-report-access': {
+            var repRes = await safeGet(cache, '/analytics/v1/reports?page_size=50');
+            var qbRes = await safeGet(cache, '/analytics/v1/custom-report-types/active?page_size=50');
+            var repCount = repRes.ok ? extractCount(repRes.data) : 0;
+            var qbCount = qbRes.ok ? extractCount(qbRes.data) : 0;
+
+            score = (repCount > 5 ? 55 : repCount > 0 ? 32 : 0) + (qbCount > 0 ? 45 : 0);
+            metrics = [
+              { id: 'custom-reports', name: 'New Custom Reports', value: repRes.ok ? String(repCount) : 'N/A', tone: repCount > 5 ? 'good' : repCount > 0 ? 'mid' : 'low', source: 'GET /analytics/v1/reports', adminPath: '/analytics/reports', helpUrl: areaDef.helpUrl },
+              { id: 'query-builder', name: 'Query Builder Types', value: qbRes.ok ? String(qbCount) : 'N/A', tone: qbCount > 0 ? 'good' : 'low', source: 'GET /analytics/v1/custom-report-types/active', adminPath: '/analytics/reports', helpUrl: 'https://help.docebo.com/hc/en-us/articles/18049540519570-Query-Builder-v2' }
+            ];
+            break;
+          }
+
+          case 'evaluation-signals': {
+            var enrRes = await safeGet(cache, '/learn/v1/enrollments?page_size=50');
+            var legRepRes = await safeGet(cache, '/report/v1/report?page_size=20');
+            var enrItems = enrRes.ok ? extractItems(enrRes.data) : [];
+            var completed = enrItems.filter(function (e) { return String(e.status || e.enrollment_status || '').toLowerCase() === 'completed'; }).length;
+            var enrTotal = enrRes.ok ? extractCount(enrRes.data) : 0;
+            var legCount = legRepRes.ok ? extractCount(legRepRes.data) : 0;
+
+            score = (enrTotal > 0 ? 45 : 0) + (completed > 0 ? 30 : 0) + (legCount > 0 ? 25 : 0);
+            metrics = [
+              { id: 'completion-tracking', name: 'Completion / Attendance', value: enrTotal > 0 ? (enrTotal + ' tracked') : '0', tone: enrTotal > 0 ? 'good' : 'low', source: 'GET /learn/v1/enrollments', adminPath: '/analytics/reports', helpUrl: areaDef.helpUrl },
+              { id: 'satisfaction-surveys', name: 'Evaluation Reports', value: legRepRes.ok ? String(legCount) : 'N/A', tone: legCount > 2 ? 'good' : legCount > 0 ? 'mid' : 'low', source: 'GET /report/v1/report', adminPath: '/analytics/reports', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124919-Managing-surveys' }
+            ];
+            break;
+          }
+
+          case 'impact-assessment': {
+            var skRes = await safeGet(cache, '/skill/v1/skillgroups?page_size=20');
+            var skCount = skRes.ok ? extractCount(skRes.data) : 0;
+            var hasEval = hasApp('evaluation') || hasApp('impact') || hasApp('metrics_that_matter');
+            score = (skCount > 0 ? 50 : 0) + (hasEval ? 50 : 0);
+            metrics = [
+              { id: 'skills-groups', name: 'Skill Groups', value: skRes.ok ? String(skCount) : 'Not active', tone: skCount > 0 ? 'good' : 'low', source: 'GET /skill/v1/skillgroups', adminPath: '/skills/manage', helpUrl: 'https://help.docebo.com/hc/en-us/categories/4406110808850-Skills' },
+              { id: 'learning-eval', name: 'Learning Evaluation', value: hasEval ? 'Active' : 'No', tone: hasEval ? 'good' : 'low', source: 'GET /manage/v1/site/bootstrap', adminPath: '/learning-evaluation', helpUrl: areaDef.helpUrl }
+            ];
+            break;
+          }
+
+          case 'roi': {
+            var hasInsights = hasApp('insights') || hasApp('learn_data') || hasApp('analytics');
+            var repResRoi = await safeGet(cache, '/analytics/v1/reports?page_size=50');
+            var repCountRoi = repResRoi.ok ? extractCount(repResRoi.data) : 0;
+            score = (hasInsights ? 55 : 15) + (repCountRoi > 10 ? 35 : repCountRoi > 0 ? 15 : 0);
+            metrics = [
+              { id: 'advanced-insights', name: 'Advanced Insights / Data', value: hasInsights ? 'Active' : 'No', tone: hasInsights ? 'good' : 'low', source: 'GET /manage/v1/site/bootstrap', adminPath: '/analytics/dashboards', helpUrl: areaDef.helpUrl },
+              { id: 'roi-attribution', name: 'Business ROI Attribution', value: 'Manual check', tone: 'neutral', source: 'No public API — review with CSM', adminPath: '/analytics/dashboards', helpUrl: areaDef.helpUrl }
+            ];
+            break;
+          }
+
+          case 'notifications': {
+            var notRes = await safeGet(cache, '/notifications/v1/notifications?page_size=50');
+            var notCount = notRes.ok ? extractCount(notRes.data) : null;
+            var hasNotifApp = hasApp('notification') || notRes.ok;
+            score = notCount !== null ? (notCount > 10 ? 85 : notCount > 2 ? 55 : 20) : (hasNotifApp ? 45 : 15);
+            metrics = [
+              { id: 'notif-count', name: '# Notifications', value: notCount !== null ? String(notCount) : (hasNotifApp ? 'Active' : 'N/A'), tone: notCount > 10 ? 'good' : notCount > 2 ? 'mid' : 'low', source: 'GET /notifications/v1/notifications', adminPath: '/notifications/manage', helpUrl: areaDef.helpUrl }
+            ];
+            break;
+          }
+
+          case 'audience-enrollment': {
+            var grpRes = await safeGet(cache, '/manage/v1/group?page_size=100');
+            var erRes = await safeGet(cache, '/manage/v1/enrollment_rules?page_size=50');
+            var grpItems = grpRes.ok ? extractItems(grpRes.data) : [];
+            var autoGroups = grpItems.filter(function (g) { return String(g.type || '').toLowerCase() === 'automatic' || g.is_automatic === true; }).length;
+            var totalGroups = grpRes.ok ? extractCount(grpRes.data) : 0;
+            var erCount = erRes.ok ? extractCount(erRes.data) : 0;
+
+            score = (autoGroups > 3 ? 50 : totalGroups > 3 ? 32 : 10) + (erCount > 3 ? 50 : erCount > 0 ? 30 : 0);
+            metrics = [
+              { id: 'auto-groups', name: '# Automatic Groups', value: grpRes.ok ? (autoGroups + ' of ' + totalGroups) : 'N/A', tone: autoGroups > 3 ? 'good' : autoGroups > 0 ? 'mid' : 'low', source: 'GET /manage/v1/group', adminPath: '/manage/groups', helpUrl: areaDef.helpUrl },
+              { id: 'enrollment-rules', name: '# Enrollment Rules', value: erRes.ok ? String(erCount) : 'N/A', tone: erCount > 3 ? 'good' : erCount > 0 ? 'mid' : 'low', source: 'GET /manage/v1/enrollment_rules', adminPath: '/manage/enrollment-rules', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126419-Managing-enrollment-rules' }
+            ];
+            break;
+          }
+
+          case 'ai-agents': {
+            var hasAiAssist = hasApp('harmony') || hasApp('ai_assistant') || hasApp('agent');
+            score = hasAiAssist ? 75 : 15;
+            metrics = [
+              { id: 'ai-assistant', name: 'AI Assistant / AgentHub', value: hasAiAssist ? 'Enabled' : 'No', tone: hasAiAssist ? 'good' : 'low', source: 'GET /manage/v1/site/bootstrap', adminPath: '/ai/agents', helpUrl: areaDef.helpUrl }
+            ];
+            break;
+          }
+
+          case 'integration-apis': {
+            var whRes = await safeGet(cache, '/notifications/v1/webhooks?page_size=50');
+            var cpRes = await safeGet(cache, '/manage/v1/contentpartners?page_size=50');
+            var whCount = whRes.ok ? extractCount(whRes.data) : 0;
+            var cpCount = cpRes.ok ? extractCount(cpRes.data) : 0;
+            var hasConnect = hasApp('connect') || hasApp('salesforce') || hasApp('teams');
+
+            score = (whCount > 0 ? 40 : 0) + (cpCount > 0 ? 25 : 0) + (hasConnect ? 35 : 10);
+            metrics = [
+              { id: 'webhooks', name: 'Active Webhooks', value: whRes.ok ? String(whCount) : 'N/A', tone: whCount > 0 ? 'good' : 'low', source: 'GET /notifications/v1/webhooks', adminPath: '/manage/webhooks', helpUrl: areaDef.helpUrl },
+              { id: 'connectors', name: 'Connectors / Integrations', value: hasConnect ? 'Active' : 'None detected', tone: hasConnect ? 'good' : 'low', source: 'GET /manage/v1/site/bootstrap', adminPath: '/manage/integrations', helpUrl: 'https://help.docebo.com/hc/en-us/categories/360002495839-Integrations' },
+              { id: 'content-partners', name: 'Content Partners', value: cpRes.ok ? String(cpCount) : 'N/A', tone: cpCount > 0 ? 'good' : 'mid', source: 'GET /manage/v1/contentpartners', adminPath: '/manage/content-partners', helpUrl: 'https://help.docebo.com/hc/en-us/categories/360002495839-Integrations' }
+            ];
+            break;
+          }
+        }
+
+        return Object.assign({}, areaDef, {
+          level: scoreBand(score),
+          score: score,
+          metrics: metrics
+        });
+      }
+
+      /* =========================================================================
+         7. DEMO DATASET (Matches Screenshot 1-4 Structure for Instant Preview)
+         ========================================================================= */
+      function buildDemoAreas() {
+        var demoMap = {
+          'content-organization': {
+            level: 'High', score: 88,
+            metrics: [
+              { id: 'catalogs', name: 'Catalogs', value: '12', tone: 'good', source: 'Demo: GET /learn/v1/catalog_content/internal/preview', adminPath: '/learn/catalog', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083840-Creating-and-managing-course-catalogs' },
+              { id: 'learning-plans', name: 'Learning Plans', value: '18', tone: 'good', source: 'Demo: GET /learningplan/v1/learningplans', adminPath: '/learningplan/manage', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083800-Creating-and-managing-learning-plans' },
+              { id: 'multilingual', name: 'Multilingual', value: '4 languages', tone: 'good', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/manage/localization', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020084000-Managing-languages-with-the-Localization-Tool' }
+            ]
+          },
+          'content-mix': {
+            level: 'Medium', score: 62,
+            metrics: [
+              { id: 'elearning', name: 'E-Learning / SCORM', value: '84', tone: 'good', source: 'Demo: GET /learn/v1/courses', adminPath: '/course/manage', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083660-Managing-courses' },
+              { id: 'ilt', name: 'ILT / VILT Courses', value: '14', tone: 'good', source: 'Demo: GET /learn/v1/courses', adminPath: '/course/manage', helpUrl: 'https://help.docebo.com/hc/en-us/articles/4429112584978-Creating-and-managing-ILT-and-VILT-courses' },
+              { id: 'assets', name: 'Coach & Share Assets', value: '0', tone: 'low', source: 'Demo: GET /share/v1/admin/assets', adminPath: '/share/assets', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124759-Managing-informal-learning-assets' }
+            ]
+          },
+          'interactive-content': {
+            level: 'Low', score: 22,
+            metrics: [
+              { id: 'role-play', name: 'AI Role Play', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/27383354359058-Using-AI-roleplay-in-Creator' },
+              { id: 'creator-games', name: 'Creator Games', value: 'No', tone: 'low', source: 'Demo: Creator lesson check', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/26032328516114-Editing-lessons-with-the-Creator-tool' },
+              { id: 'code-blocks', name: 'Code Blocks', value: 'No', tone: 'low', source: 'Demo: Creator lesson check', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/26032328516114-Editing-lessons-with-the-Creator-tool' },
+              { id: 'podcasts', name: 'Audio / Podcasts', value: 'No', tone: 'low', source: 'Demo: Creator lesson check', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/22017806044946-Creating-and-managing-Creator-lessons' }
+            ]
+          },
+          'collaborative-content': {
+            level: 'Medium', score: 55,
+            metrics: [
+              { id: 'channels', name: 'Channels', value: '6', tone: 'good', source: 'Demo: GET /share/v1/admin/channels', adminPath: '/share/channels', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124779-Creating-and-managing-channels' },
+              { id: 'communities', name: 'Communities', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/communities', helpUrl: 'https://help.docebo.com/hc/en-us/categories/1500001425922-Communities-and-social-learning' }
+            ]
+          },
+          'access-navigation': {
+            level: 'High', score: 85,
+            metrics: [
+              { id: 'sso', name: 'SSO', value: 'Azure AD', tone: 'neutral', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/pages/admin/sso', helpUrl: 'https://help.docebo.com/hc/en-us/sections/360005441820-Single-Sign-On-SSO' },
+              { id: 'general-nav', name: 'Custom Menus', value: '5', tone: 'good', source: 'Demo: GET /pages/v1/menus', adminPath: '/pages/admin/manage-menus', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020081140-Managing-custom-menus' },
+              { id: 'mobile-exp', name: 'Mobile Experience', value: 'Mobile Responsive', tone: 'neutral', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/pages/admin/mobile', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020127999-Managing-the-Go-Learn-mobile-app' },
+              { id: 'companion', name: 'Docebo Companion', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/pages/admin/companion', helpUrl: 'https://help.docebo.com/hc/en-us/articles/33181993176210' }
+            ]
+          },
+          'interface-branding': {
+            level: 'Medium', score: 60,
+            metrics: [
+              { id: 'signin-branding', name: 'Sign-in & Logo', value: 'Branded', tone: 'good', source: 'Demo: GET /visual-experience-engine/v1/branding', adminPath: '/pages/admin/branding', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124659-Configuring-the-branding-look-and-feel-of-your-platform' },
+              { id: 'widget-pages', name: 'Custom Widget Pages', value: '4', tone: 'good', source: 'Demo: GET /pages/v1/pages', adminPath: '/pages/admin/manage-pages', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020081160-Managing-widget-pages' },
+              { id: 'custom-css', name: 'Custom Styles (CSS)', value: 'No', tone: 'mid', source: 'Demo: GET /visual-experience-engine/v1/branding', adminPath: '/pages/admin/branding', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124659-Configuring-the-branding-look-and-feel-of-your-platform' }
+            ]
+          },
+          'certification-recognition': {
+            level: 'High', score: 86,
+            metrics: [
+              { id: 'certifications', name: 'Certifications', value: '9', tone: 'good', source: 'Demo: GET /learn/v1/certification', adminPath: '/learn/certifications', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083820-Managing-certifications-and-retraining' },
+              { id: 'gamification', name: 'Gamification App', value: 'Active', tone: 'good', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/share/gamification', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020125679-Activating-and-managing-the-Gamification-app' },
+              { id: 'badges', name: 'Badges Configured', value: '16', tone: 'good', source: 'Demo: GET /share/v1/gamification/badges', adminPath: '/share/gamification', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020125679-Activating-and-managing-the-Gamification-app' }
+            ]
+          },
+          'personalized-experience': {
+            level: 'Medium', score: 62,
+            metrics: [
+              { id: 'multidomain', name: 'Extended Enterprise', value: '2 domains', tone: 'good', source: 'Demo: GET /manage/v1/multidomain', adminPath: '/manage/multidomain', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126339-Managing-the-Extended-Enterprise-app' },
+              { id: 'user-fields', name: 'User Additional Fields', value: '7', tone: 'good', source: 'Demo: GET /manage/v1/user_fields', adminPath: '/manage/user-fields', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020084040-Creating-and-managing-user-additional-fields' },
+              { id: 'personalized-pages', name: 'Targeted Pages', value: '3', tone: 'mid', source: 'Demo: GET /pages/v1/pages', adminPath: '/pages/admin/manage-pages', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020081160-Managing-widget-pages' }
+            ]
+          },
+          'ease-of-report-access': {
+            level: 'Low', score: 25,
+            metrics: [
+              { id: 'custom-reports', name: 'New Custom Reports', value: '1', tone: 'low', source: 'Demo: GET /analytics/v1/reports', adminPath: '/analytics/reports', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126499-Creating-and-managing-custom-reports' },
+              { id: 'query-builder', name: 'Query Builder Types', value: '0', tone: 'low', source: 'Demo: GET /analytics/v1/custom-report-types/active', adminPath: '/analytics/reports', helpUrl: 'https://help.docebo.com/hc/en-us/articles/18049540519570-Query-Builder-v2' }
+            ]
+          },
+          'evaluation-signals': {
+            level: 'Low', score: 30,
+            metrics: [
+              { id: 'completion-tracking', name: 'Completion / Attendance', value: 'Basic', tone: 'mid', source: 'Demo: GET /learn/v1/enrollments', adminPath: '/analytics/reports', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124919-Managing-surveys' },
+              { id: 'satisfaction-surveys', name: 'Evaluation Reports', value: '0', tone: 'low', source: 'Demo: GET /report/v1/report', adminPath: '/analytics/reports', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124919-Managing-surveys' }
+            ]
+          },
+          'impact-assessment': {
+            level: 'Low', score: 15,
+            metrics: [
+              { id: 'skills-groups', name: 'Skill Groups', value: '0', tone: 'low', source: 'Demo: GET /skill/v1/skillgroups', adminPath: '/skills/manage', helpUrl: 'https://help.docebo.com/hc/en-us/categories/4406110808850-Skills' },
+              { id: 'learning-eval', name: 'Learning Evaluation', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/learning-evaluation', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020128559-Learning-Evaluation-Overview' }
+            ]
+          },
+          'roi': {
+            level: 'Low', score: 18,
+            metrics: [
+              { id: 'advanced-insights', name: 'Advanced Insights / Data', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/analytics/dashboards', helpUrl: 'https://help.docebo.com/hc/en-us/articles/12231370602130-The-Usage-dashboard' },
+              { id: 'roi-attribution', name: 'Business ROI Attribution', value: 'Manual check', tone: 'neutral', source: 'No public API — review with CSM', adminPath: '/analytics/dashboards', helpUrl: 'https://help.docebo.com/hc/en-us/articles/12231370602130-The-Usage-dashboard' }
+            ]
+          },
+          'notifications': {
+            level: 'Low', score: 24,
+            metrics: [
+              { id: 'notif-count', name: '# Notifications', value: '2', tone: 'low', source: 'Demo: GET /notifications/v1/notifications', adminPath: '/notifications/manage', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126259-Configuring-notifications' }
+            ]
+          },
+          'audience-enrollment': {
+            level: 'Medium', score: 58,
+            metrics: [
+              { id: 'auto-groups', name: '# Automatic Groups', value: '6 of 14', tone: 'good', source: 'Demo: GET /manage/v1/group', adminPath: '/manage/groups', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020084100-Managing-groups' },
+              { id: 'enrollment-rules', name: '# Enrollment Rules', value: '2', tone: 'mid', source: 'Demo: GET /manage/v1/enrollment_rules', adminPath: '/manage/enrollment-rules', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126419-Managing-enrollment-rules' }
+            ]
+          },
+          'ai-agents': {
+            level: 'Low', score: 15,
+            metrics: [
+              { id: 'ai-assistant', name: 'AI Assistant / AgentHub', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/ai/agents', helpUrl: 'https://help.docebo.com/hc/en-us/articles/31318530800786-AI-credit-system-overview' }
+            ]
+          },
+          'integration-apis': {
+            level: 'Medium', score: 58,
+            metrics: [
+              { id: 'webhooks', name: 'Active Webhooks', value: '3', tone: 'good', source: 'Demo: GET /notifications/v1/webhooks', adminPath: '/manage/webhooks', helpUrl: 'https://developer.docebo.com/docs/creating-and-managing-webhooks' },
+              { id: 'connectors', name: 'Connectors / Integrations', value: 'Active', tone: 'good', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/manage/integrations', helpUrl: 'https://help.docebo.com/hc/en-us/categories/360002495839-Integrations' },
+              { id: 'content-partners', name: 'Content Partners', value: '0', tone: 'mid', source: 'Demo: GET /manage/v1/contentpartners', adminPath: '/manage/content-partners', helpUrl: 'https://help.docebo.com/hc/en-us/categories/360002495839-Integrations' }
+            ]
+          }
+        };
+
+        return AREAS_DEF.map(function (def) {
+          return Object.assign({}, def, demoMap[def.id]);
+        });
+      }
+
+      /* =========================================================================
+         8. BAR-CHART-TO-WHEEL MORPH ANIMATION
+         ========================================================================= */
+      var SVG_NS = 'http://www.w3.org/2000/svg';
+
+      function elSvg(tag, attrs) {
+        var n = document.createElementNS(SVG_NS, tag);
+        if (attrs) {
+          Object.keys(attrs).forEach(function (k) { n.setAttribute(k, attrs[k]); });
+        }
+        return n;
+      }
+
+      function initMorphBarChart() {
+        var svg = document.getElementById('morphSvg');
+        svg.innerHTML = '';
+
+        // Baseline
+        svg.appendChild(elSvg('line', {
+          id: 'morphBaseline',
+          x1: 50, y1: 315, x2: 550, y2: 315,
+          stroke: 'rgba(255,255,255,0.2)',
+          'stroke-width': '1.5'
+        }));
+
+        var barSlot = 500 / 16;
+        var barW = barSlot - 7;
+
+        AREAS_DEF.forEach(function (area, i) {
+          var pillar = PILLARS.find(function (p) { return p.id === area.pillarId; });
+          var x = 50 + i * barSlot + 3.5;
+          var path = elSvg('path', {
+            id: 'morphBar-' + i,
+            fill: pillar.color,
+            'fill-opacity': '0.28',
+            stroke: 'rgba(255,255,255,0.22)',
+            'stroke-width': '1',
+            d: rectToSampledPath(x, 315 - 10, barW, 10)
+          });
+          path.dataset.x = String(x);
+          path.dataset.w = String(barW);
+          path.dataset.h = '10';
+          svg.appendChild(path);
+        });
+      }
+
+      function rectToSampledPath(x, y, w, h) {
+        // Sample 8 points along top edge and 8 along bottom edge so it morphs cleanly into a curved arc
+        var pts = [];
+        var steps = 8;
+        for (var i = 0; i <= steps; i++) {
+          pts.push([x + (w * i) / steps, y]);
+        }
+        for (var j = steps; j >= 0; j--) {
+          pts.push([x + (w * j) / steps, y + h]);
+        }
+        return pointsToPath(pts);
+      }
+
+      function arcToSampledPoints(cx, cy, rIn, rOut, degStart, degEnd) {
+        var pts = [];
+        var steps = 8;
+        var a0 = (degStart * Math.PI) / 180;
+        var a1 = (degEnd * Math.PI) / 180;
+        for (var i = 0; i <= steps; i++) {
+          var a = a0 + ((a1 - a0) * i) / steps;
+          pts.push([cx + rOut * Math.cos(a), cy + rOut * Math.sin(a)]);
+        }
+        for (var j = steps; j >= 0; j--) {
+          var b = a0 + ((a1 - a0) * j) / steps;
+          pts.push([cx + rIn * Math.cos(b), cy + rIn * Math.sin(b)]);
+        }
+        return pts;
+      }
+
+      function pointsToPath(pts) {
+        var d = 'M ' + pts[0][0].toFixed(2) + ' ' + pts[0][1].toFixed(2);
+        for (var i = 1; i < pts.length; i++) {
+          d += ' L ' + pts[i][0].toFixed(2) + ' ' + pts[i][1].toFixed(2);
+        }
+        return d + ' Z';
+      }
+
+      function growMorphBar(index, level) {
+        var bar = document.getElementById('morphBar-' + index);
+        if (!bar) return;
+        var x = parseFloat(bar.dataset.x);
+        var w = parseFloat(bar.dataset.w);
+        var targetH = Math.round(LEVEL_RATIO[level] * 210);
+        bar.dataset.h = String(targetH);
+        bar.setAttribute('fill-opacity', level === 'High' ? '0.96' : level === 'Medium' ? '0.78' : '0.48');
+        bar.setAttribute('d', rectToSampledPath(x, 315 - targetH, w, targetH));
+      }
+
+      function animateBarsToCircle(areas) {
+        return new Promise(function (resolve) {
+          var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          if (reduced) { resolve(); return; }
+
+          var baseline = document.getElementById('morphBaseline');
+          var cx = 300, cy = 200, rIn = 94, maxThick = 74;
+          var wedgeSpan = 360 / 16;
+          var gap = 1.6;
+
+          var barSpecs = areas.map(function (area, i) {
+            var bar = document.getElementById('morphBar-' + i);
+            var x = parseFloat(bar.dataset.x);
+            var w = parseFloat(bar.dataset.w);
+            var h = parseFloat(bar.dataset.h);
+            var startPts = [];
+            var steps = 8;
+            for (var s = 0; s <= steps; s++) startPts.push([x + (w * s) / steps, 315 - h]);
+            for (var t = steps; t >= 0; t--) startPts.push([x + (w * t) / steps, 315]);
+
+            var degStart = -90 + i * wedgeSpan + gap / 2;
+            var degEnd = -90 + (i + 1) * wedgeSpan - gap / 2;
+            var rOut = rIn + Math.round(LEVEL_RATIO[area.level] * maxThick);
+            var endPts = arcToSampledPoints(cx, cy, rIn, rOut, degStart, degEnd);
+            return { el: bar, startPts: startPts, endPts: endPts };
+          });
+
+          var duration = 880;
+          var startTime = performance.now();
+
+          function frame(now) {
+            var rawT = Math.min(1, (now - startTime) / duration);
+            // Smooth cubic-bezier-like easeInOutCubic
+            var t = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+
+            if (baseline) baseline.setAttribute('opacity', String(Math.max(0, 1 - t * 2.4)));
+
+            barSpecs.forEach(function (spec) {
+              var cur = spec.startPts.map(function (p, idx) {
+                var q = spec.endPts[idx];
+                return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+              });
+              spec.el.setAttribute('d', pointsToPath(cur));
+            });
+
+            if (rawT < 1) {
+              requestAnimationFrame(frame);
+            } else {
+              setTimeout(resolve, 180);
+            }
+          }
+
+          requestAnimationFrame(frame);
+        });
+      }
+
+      async function runLiveAssessment() {
+        showScreen('loading');
+        initMorphBarChart();
+        document.getElementById('loadingTitle').textContent = 'Assessing ' + activePlatformOrigin.replace(/^https:\/\//, '');
+        document.getElementById('loadingProgressFill').style.width = '0%';
+
+        var cache = {};
+        var results = [];
+
+        for (var i = 0; i < AREAS_DEF.length; i++) {
+          var def = AREAS_DEF[i];
+          document.getElementById('loadingStatus').textContent = (i + 1) + ' / 16 · ' + def.name + ' (' + def.apiLabel.split(',')[0] + ')';
+          try {
+            var areaResult = await assessAreaLive(def, cache);
+            results.push(areaResult);
+            growMorphBar(i, areaResult.level);
+            document.getElementById('loadingProgressFill').style.width = Math.round(((i + 1) / AREAS_DEF.length) * 100) + '%';
+          } catch (err) {
+            if (err.code === 401) {
+              disconnectClean('Your access token expired during assessment (401). Please reconnect.');
+              return;
+            }
+            results.push(Object.assign({}, def, { level: 'Low', score: 0, metrics: [] }));
+            growMorphBar(i, 'Low');
+          }
+        }
+
+        document.getElementById('loadingStatus').textContent = 'Wrapping optimization wheel...';
+        await animateBarsToCircle(results);
+        finishAssessment(results, activePlatformOrigin.replace(/^https:\/\//, ''));
+      }
+
+      async function runDemoAssessment() {
+        isDemoMode = true;
+        updateHeaderSession();
+        showScreen('loading');
+        initMorphBarChart();
+        document.getElementById('loadingTitle').textContent = 'Simulating live API assessment';
+        document.getElementById('loadingProgressFill').style.width = '0%';
+
+        var demoAreas = buildDemoAreas();
+        for (var i = 0; i < demoAreas.length; i++) {
+          var a = demoAreas[i];
+          document.getElementById('loadingStatus').textContent = (i + 1) + ' / 16 · ' + a.name + ' (' + a.apiLabel.split(',')[0] + ')';
+          growMorphBar(i, a.level);
+          document.getElementById('loadingProgressFill').style.width = Math.round(((i + 1) / demoAreas.length) * 100) + '%';
+          await new Promise(function (r) { setTimeout(r, 95); });
+        }
+
+        document.getElementById('loadingStatus').textContent = 'Wrapping optimization wheel...';
+        await animateBarsToCircle(demoAreas);
+        finishAssessment(demoAreas, 'Sample Docebo Tenant (Demo)');
+      }
+
+      function finishAssessment(areas, platformLabel) {
+        var pillarsWithStats = PILLARS.map(function (p) {
+          var pAreas = areas.filter(function (a) { return a.pillarId === p.id; });
+          var stage = getStageForPillar(pAreas);
+          return Object.assign({}, p, {
+            areas: pAreas,
+            stageName: stage.name,
+            stageNum: stage.stageNum
+          });
+        });
+
+        assessmentData = {
+          platformLabel: platformLabel,
+          areas: areas,
+          pillars: pillarsWithStats,
+          highCount: areas.filter(function (a) { return a.level === 'High'; }).length,
+          medCount: areas.filter(function (a) { return a.level === 'Medium'; }).length,
+          lowCount: areas.filter(function (a) { return a.level === 'Low'; }).length
+        };
+
+        navState = { view: 'overview', pillarId: null, areaId: null, metricId: null };
+        showScreen('dashboard');
+        renderDashboard();
+      }
+
+      /* =========================================================================
+         9. INTERACTIVE ROTATING WHEEL RENDERER
+         ========================================================================= */
+      function polarToCartesian(cx, cy, r, angleDeg) {
+        var rad = (angleDeg * Math.PI) / 180;
+        return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
+      }
+
+      function describeArcWedge(cx, cy, rIn, rOut, startDeg, endDeg) {
+        var p1 = polarToCartesian(cx, cy, rOut, startDeg);
+        var p2 = polarToCartesian(cx, cy, rOut, endDeg);
+        var p3 = polarToCartesian(cx, cy, rIn, endDeg);
+        var p4 = polarToCartesian(cx, cy, rIn, startDeg);
+        var large = (endDeg - startDeg) > 180 ? 1 : 0;
+        return [
+          'M', p1.x.toFixed(2), p1.y.toFixed(2),
+          'A', rOut, rOut, 0, large, 1, p2.x.toFixed(2), p2.y.toFixed(2),
+          'L', p3.x.toFixed(2), p3.y.toFixed(2),
+          'A', rIn, rIn, 0, large, 0, p4.x.toFixed(2), p4.y.toFixed(2),
+          'Z'
+        ].join(' ');
+      }
+
+      function describeArcStroke(cx, cy, r, startDeg, endDeg) {
+        var p1 = polarToCartesian(cx, cy, r, startDeg);
+        var p2 = polarToCartesian(cx, cy, r, endDeg);
+        var large = (endDeg - startDeg) > 180 ? 1 : 0;
+        return 'M ' + p1.x.toFixed(2) + ' ' + p1.y.toFixed(2) + ' A ' + r + ' ' + r + ' 0 ' + large + ' 1 ' + p2.x.toFixed(2) + ' ' + p2.y.toFixed(2);
+      }
+
+      function computeWheelRotation() {
+        if (navState.view === 'overview') return 0;
+        if (navState.view === 'pillar') {
+          var pIdx = PILLARS.findIndex(function (p) { return p.id === navState.pillarId; });
+          if (pIdx < 0) return 0;
+          var pillarMid = PILLARS[pIdx].startAngle + 45;
+          return -pillarMid; // Rotate so selected pillar centers at 0 deg (3 o'clock)
+        }
+        if (navState.view === 'area' || navState.view === 'metric') {
+          var aIdx = AREAS_DEF.findIndex(function (a) { return a.id === navState.areaId; });
+          if (aIdx < 0) return 0;
+          var areaMid = -90 + aIdx * 22.5 + 11.25;
+          return -areaMid; // Rotate so selected area wedge sits dead-center at 3 o'clock
+        }
+        return 0;
+      }
+
+      function renderWheel() {
+        if (!assessmentData) return;
+        var svg = document.getElementById('wheelSvg');
+        var viewport = document.getElementById('wheelViewport');
+        viewport.className = 'wheel-viewport' +
+          (navState.view === 'area' ? ' mode-area' : '') +
+          (navState.view === 'metric' ? ' mode-metric' : '');
+
+        var cx = 300, cy = 300;
+        var rHub = 64;
+        var rPillarIn = 70, rPillarOut = 152;
+        var rAreaIn = 158, rAreaMax = 224;
+        var rotDeg = computeWheelRotation();
+
+        svg.innerHTML = '';
+
+        // Subtle concentric orbit rings
+        [244, 272].forEach(function (r, idx) {
+          svg.appendChild(elSvg('circle', {
+            cx: cx, cy: cy, r: r,
+            fill: 'none',
+            stroke: 'rgba(255,255,255,' + (idx === 0 ? '0.10' : '0.06') + ')',
+            'stroke-dasharray': idx === 0 ? '2 6' : 'none',
+            'stroke-width': '1'
+          }));
+        });
+
+        var rotator = elSvg('g', {
+          class: 'wheel-rotator',
+          style: 'transform: rotate(' + rotDeg + 'deg);'
+        });
+
+        // 1. Inner 4 Pillar Quadrants
+        assessmentData.pillars.forEach(function (pillar) {
+          var isDim = (navState.view === 'pillar' || navState.view === 'area') && navState.pillarId !== pillar.id;
+          var wedge = elSvg('path', {
+            d: describeArcWedge(cx, cy, rPillarIn, rPillarOut, pillar.startAngle + 1.2, pillar.startAngle + 88.8),
+            fill: pillar.color,
+            class: 'wheel-pillar-wedge' + (isDim ? ' wheel-dimmed' : ''),
+            'data-pillar-id': pillar.id
+          });
+          wedge.addEventListener('click', function () {
+            navigateTo('pillar', pillar.id, null, null);
+          });
+          rotator.appendChild(wedge);
+
+          // Counter-rotated pillar label inside quadrant
+          var midDeg = pillar.startAngle + 45;
+          var pos = polarToCartesian(cx, cy, (rPillarIn + rPillarOut) / 2, midDeg);
+          var gLbl = elSvg('g', {
+            transform: 'translate(' + pos.x.toFixed(1) + ',' + pos.y.toFixed(1) + ') rotate(' + (-rotDeg) + ')',
+            class: isDim ? 'wheel-dimmed' : ''
+          });
+          var words = pillar.name.split(' ');
+          var line1 = words.length > 2 ? words.slice(0, 2).join(' ') : words[0];
+          var line2 = words.length > 2 ? words.slice(2).join(' ') : (words[1] || '');
+          var t1 = elSvg('text', { x: 0, y: line2 ? -2 : 4, 'text-anchor': 'middle', fill: pillar.ink, class: 'pillar-label-text' });
+          t1.textContent = line1;
+          gLbl.appendChild(t1);
+          if (line2) {
+            var t2 = elSvg('text', { x: 0, y: 12, 'text-anchor': 'middle', fill: pillar.ink, class: 'pillar-label-text' });
+            t2.textContent = line2;
+            gLbl.appendChild(t2);
+          }
+          rotator.appendChild(gLbl);
+        });
+
+        // 2. Outer 16 Area Wedges
+        assessmentData.areas.forEach(function (area, idx) {
+          var pillar = PILLARS.find(function (p) { return p.id === area.pillarId; });
+          var startDeg = -90 + idx * 22.5 + 1.1;
+          var endDeg = -90 + (idx + 1) * 22.5 - 1.1;
+          var rVal = rAreaIn + Math.round(LEVEL_RATIO[area.level] * (rAreaMax - rAreaIn));
+          var isSelectedArea = navState.view === 'area' && navState.areaId === area.id;
+          var isDim = (navState.view === 'pillar' && navState.pillarId !== area.pillarId) ||
+                      (navState.view === 'area' && navState.areaId !== area.id);
+
+          // Full slot backdrop track
+          var track = elSvg('path', {
+            d: describeArcWedge(cx, cy, rAreaIn, rAreaMax, startDeg, endDeg),
+            fill: 'rgba(255,255,255,0.06)',
+            stroke: 'rgba(255,255,255,0.12)',
+            'stroke-width': '1',
+            class: 'wheel-wedge' + (isDim ? ' wheel-dimmed' : '')
+          });
+          track.addEventListener('click', function () {
+            navigateTo('area', area.pillarId, area.id, null);
+          });
+          rotator.appendChild(track);
+
+          // Filled score wedge
+          var fillWedge = elSvg('path', {
+            d: describeArcWedge(cx, cy, rAreaIn, rVal, startDeg, endDeg),
+            fill: pillar.color,
+            'fill-opacity': area.level === 'High' ? '0.96' : area.level === 'Medium' ? '0.78' : '0.52',
+            class: 'wheel-wedge' + (isDim ? ' wheel-dimmed' : '') + (isSelectedArea ? ' wheel-selected-outline' : ''),
+            'data-area-id': area.id
+          });
+          fillWedge.addEventListener('click', function () {
+            navigateTo('area', area.pillarId, area.id, null);
+          });
+          rotator.appendChild(fillWedge);
+
+          // Dashed benchmark arc (shown in Pillar & Area drill-down views)
+          if (navState.view === 'pillar' || navState.view === 'area') {
+            var rBench = rAreaIn + Math.round(LEVEL_RATIO[area.benchmark] * (rAreaMax - rAreaIn));
+            var benchStrokeBg = elSvg('path', {
+              d: describeArcStroke(cx, cy, rBench, startDeg + 1, endDeg - 1),
+              fill: 'none',
+              stroke: '#070B2B',
+              'stroke-width': '3.5',
+              opacity: isDim ? '0.2' : '0.9'
+            });
+            var benchStroke = elSvg('path', {
+              d: describeArcStroke(cx, cy, rBench, startDeg + 1, endDeg - 1),
+              fill: 'none',
+              stroke: '#FFFFFF',
+              'stroke-width': '2',
+              'stroke-dasharray': '4 3',
+              opacity: isDim ? '0.25' : '0.95'
+            });
+            rotator.appendChild(benchStrokeBg);
+            rotator.appendChild(benchStroke);
+          }
+
+          // Outer Label (keep upright by counter-rotating; show relevant labels per view)
+          var showLabel = navState.view === 'overview' ||
+                          (navState.view === 'pillar' && area.pillarId === navState.pillarId) ||
+                          (navState.view === 'area' && area.id === navState.areaId);
+
+          if (showLabel) {
+            var mid = (startDeg + endDeg) / 2;
+            var worldDeg = ((mid + rotDeg) % 360 + 360) % 360;
+            var rLabel = navState.view === 'area' ? 242 : 244;
+            var lPos = polarToCartesian(cx, cy, rLabel, mid);
+            var anchor = (worldDeg > 100 && worldDeg < 260) ? 'end' : (worldDeg < 80 || worldDeg > 280) ? 'start' : 'middle';
+
+            var lblG = elSvg('g', {
+              transform: 'translate(' + lPos.x.toFixed(1) + ',' + lPos.y.toFixed(1) + ') rotate(' + (-rotDeg) + ')',
+              class: 'wheel-label-group'
+            });
+            var shortName = area.name.length > 18 ? area.name.slice(0, 17) + '…' : area.name;
+            var lt = elSvg('text', { x: 0, y: 0, 'text-anchor': anchor, class: 'wheel-label-title' });
+            lt.textContent = shortName;
+            var ls = elSvg('text', { x: 0, y: 13, 'text-anchor': anchor, class: 'wheel-label-sub' });
+            ls.textContent = area.level;
+            lblG.appendChild(lt);
+            lblG.appendChild(ls);
+            rotator.appendChild(lblG);
+          }
+        });
+
+        svg.appendChild(rotator);
+
+        // 3. Center Hub (does not rotate)
+        var hub = elSvg('circle', { cx: cx, cy: cy, r: rHub, class: 'center-hub-circle' });
+        hub.addEventListener('click', function () {
+          navigateTo('overview', null, null, null);
+        });
+        svg.appendChild(hub);
+
+        var hubBig = elSvg('text', { x: cx, y: cy + 2, class: 'center-hub-big' });
+        var hubSmall = elSvg('text', { x: cx, y: cy + 22, class: 'center-hub-small' });
+
+        if (navState.view === 'overview') {
+          hubBig.setAttribute('font-size', '30');
+          hubBig.textContent = String(assessmentData.lowCount);
+          hubSmall.textContent = 'Low of 16';
+        } else {
+          var activePillar = assessmentData.pillars.find(function (p) { return p.id === navState.pillarId; });
+          hubBig.setAttribute('font-size', '17');
+          hubBig.textContent = activePillar ? activePillar.stageName : '';
+          hubSmall.textContent = activePillar ? ('stage ' + activePillar.stageNum + ' of 4') : '';
+        }
+        svg.appendChild(hubBig);
+        svg.appendChild(hubSmall);
+      }
+
+      /* =========================================================================
+         10. RIGHT DETAIL PANEL & METRIC SPOTLIGHT RENDERERS
+         ========================================================================= */
+      function navigateTo(view, pillarId, areaId, metricId) {
+        navState = { view: view, pillarId: pillarId, areaId: areaId, metricId: metricId };
+        renderDashboard();
+      }
+
+      function renderDashboard() {
+        if (!assessmentData) return;
+        renderWheel();
+        renderMetricSpotlight();
+        renderDetailPanel();
+      }
+
+      function renderMetricSpotlight() {
+        var el = document.getElementById('metricSpotlight');
+        if (navState.view !== 'metric') {
+          el.classList.add('hidden');
+          el.innerHTML = '';
+          return;
+        }
+        var area = assessmentData.areas.find(function (a) { return a.id === navState.areaId; });
+        var metric = area && area.metrics.find(function (m) { return m.id === navState.metricId; });
+        if (!area || !metric) { el.classList.add('hidden'); return; }
+
+        var valToneCls = metric.tone === 'good' ? 'val-good' : metric.tone === 'mid' ? 'val-mid' : metric.tone === 'low' ? 'val-low' : '';
+        var valLenCls = String(metric.value).length > 7 ? ' val-long' : '';
+
+        // Wavy glowing electric border SVG matching Screenshot 4
+        var wavySvg =
+          '<svg class="spotlight-border-svg" viewBox="0 0 470 250" preserveAspectRatio="none">' +
+            '<defs><filter id="glowLine"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>' +
+            '<path d="M16,10 Q40,6 64,11 T112,9 T160,11 T208,8 T256,11 T304,9 T352,11 T400,8 T454,12 Q462,40 459,75 T461,135 T458,195 T454,238 Q420,243 380,238 T300,241 T220,238 T140,241 T60,238 T14,236 Q8,200 11,160 T9,100 T12,45 Z" fill="none" stroke="#D5A6FF" stroke-width="2.5" filter="url(#glowLine)"/>' +
+          '</svg>';
+
+        var ringsSvg =
+          '<svg class="spotlight-rings" viewBox="0 0 240 240">' +
+            '<circle cx="120" cy="120" r="46" fill="none" stroke="#FFFFFF" stroke-width="1"/>' +
+            '<circle cx="120" cy="120" r="78" fill="none" stroke="#FFFFFF" stroke-width="1"/>' +
+            '<circle cx="120" cy="120" r="110" fill="none" stroke="#FFFFFF" stroke-width="1"/>' +
+          '</svg>';
+
+        el.innerHTML =
+          '<div class="spotlight-box">' +
+            wavySvg + ringsSvg +
+            '<div>' +
+              '<h3 class="spotlight-name">' + escapeHtml(metric.name) + '</h3>' +
+              '<span class="spotlight-area-pill">' + escapeHtml(area.name) + ': ' + escapeHtml(area.level.toUpperCase()) + '</span>' +
+              '<div class="spotlight-source">' + escapeHtml(metric.source) + '</div>' +
+            '</div>' +
+            '<div class="spotlight-val ' + valToneCls + valLenCls + '">' + escapeHtml(metric.value) + '</div>' +
+          '</div>';
+        el.classList.remove('hidden');
+      }
+
+      function renderDetailPanel() {
+        var col = document.getElementById('detailCol');
+        col.innerHTML = '';
+
+        if (navState.view === 'overview') {
+          var firstLow = assessmentData.areas.find(function (a) { return a.level === 'Low'; }) || assessmentData.areas[0];
+
+          col.innerHTML =
+            '<div class="breadcrumbs"><span class="crumb-current">Overview</span></div>' +
+            '<h1 class="detail-title">Your platform optimization</h1>' +
+            '<p class="detail-sub"><strong>' + escapeHtml(assessmentData.platformLabel) + ':</strong> ' +
+              assessmentData.highCount + ' areas are High, ' +
+              assessmentData.medCount + ' are Medium, and ' +
+              assessmentData.lowCount + ' are Low.' +
+              '<span class="info-tip-wrap"><button type="button" class="info-tip-btn" aria-label="Scoring provenance">i</button>' +
+              '<span class="info-tip-pop">Scored live across 16 Docebo areas using read-only Superadmin API probes. Click any pillar or wedge to inspect the underlying endpoints.</span></span>' +
+            '</p>' +
+            '<div class="pillar-grid" id="overviewPillarGrid"></div>' +
+            '<div class="cta-row"><button type="button" class="primary-cta" id="btnStartFirstLow">Start with ' + escapeHtml(firstLow.name) + '</button></div>';
+
+          var grid = document.getElementById('overviewPillarGrid');
+          assessmentData.pillars.forEach(function (pillar) {
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'glass-card';
+            btn.dataset.gleanId = 'pillar-card-' + pillar.id;
+            btn.innerHTML =
+              '<span class="icon-tile' + (pillar.ink === '#FFFFFF' ? ' light-ink' : '') + '" style="background:' + pillar.color + '">' + getIconSvg(pillar.icon, 19) + '</span>' +
+              '<span class="card-text-col">' +
+                '<div class="card-title">' + escapeHtml(pillar.name) + '</div>' +
+                '<div class="card-desc">' + escapeHtml(pillar.stageName) + '</div>' +
+              '</span>';
+            btn.addEventListener('click', function () {
+              navigateTo('pillar', pillar.id, null, null);
+            });
+            grid.appendChild(btn);
+          });
+
+          document.getElementById('btnStartFirstLow').addEventListener('click', function () {
+            navigateTo('area', firstLow.pillarId, firstLow.id, null);
+          });
+          return;
+        }
+
+        if (navState.view === 'pillar') {
+          var pillar = assessmentData.pillars.find(function (p) { return p.id === navState.pillarId; });
+          if (!pillar) return;
+
+          col.innerHTML =
+            '<div class="breadcrumbs">' +
+              '<button type="button" class="crumb-btn" id="crumbOverview">Overview</button>' +
+              '<span class="crumb-sep">›</span>' +
+              '<span class="crumb-current">' + escapeHtml(pillar.name) + '</span>' +
+            '</div>' +
+            '<h1 class="detail-title">' + escapeHtml(pillar.name) + '</h1>' +
+            '<p class="detail-sub">' + escapeHtml(pillar.question) + '</p>' +
+            '<div class="area-stack" id="pillarAreaStack"></div>' +
+            '<div class="bench-legend"><span class="bench-dash"></span><span>Average of assessed clients</span></div>';
+
+          document.getElementById('crumbOverview').addEventListener('click', function () {
+            navigateTo('overview', null, null, null);
+          });
+
+          var stack = document.getElementById('pillarAreaStack');
+          pillar.areas.forEach(function (area) {
+            var bench = compareBenchmark(area.level, area.benchmark);
+            var metricSummary = area.metrics.map(function (m) { return m.name; }).join(', ');
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'glass-card';
+            btn.dataset.gleanId = 'area-card-' + area.id;
+            btn.innerHTML =
+              '<span class="icon-tile' + (pillar.ink === '#FFFFFF' ? ' light-ink' : '') + '" style="background:' + pillar.color + '">' + getIconSvg(area.icon, 18) + '</span>' +
+              '<span class="card-text-col">' +
+                '<div class="card-title">' + escapeHtml(area.name) + '</div>' +
+                '<div class="card-desc">' + escapeHtml(metricSummary) + '</div>' +
+              '</span>' +
+              '<span class="area-card-right">' +
+                '<span class="level-pill ' + area.level.toLowerCase() + '">' + escapeHtml(area.level) + '</span>' +
+                '<span class="bench-label ' + bench.cls + '">' + bench.symbol + ' ' + bench.text + '</span>' +
+              '</span>';
+            btn.addEventListener('click', function () {
+              navigateTo('area', pillar.id, area.id, null);
+            });
+            stack.appendChild(btn);
+          });
+          return;
+        }
+
+        if (navState.view === 'area') {
+          var pArea = assessmentData.pillars.find(function (p) { return p.id === navState.pillarId; });
+          var area = assessmentData.areas.find(function (a) { return a.id === navState.areaId; });
+          if (!pArea || !area) return;
+          var benchA = compareBenchmark(area.level, area.benchmark);
+
+          col.innerHTML =
+            '<div class="breadcrumbs">' +
+              '<button type="button" class="crumb-btn" id="crumbOverview">Overview</button>' +
+              '<span class="crumb-sep">›</span>' +
+              '<button type="button" class="crumb-btn" id="crumbPillar">' + escapeHtml(pArea.name) + '</button>' +
+              '<span class="crumb-sep">›</span>' +
+              '<span class="crumb-current">' + escapeHtml(area.name) + '</span>' +
+            '</div>' +
+            '<h1 class="detail-title">' + escapeHtml(area.name) + '</h1>' +
+            '<div class="area-header-meta">' +
+              '<span class="level-pill ' + area.level.toLowerCase() + '">' + escapeHtml(area.level) + '</span>' +
+              '<span class="bench-label ' + benchA.cls + '">' + benchA.symbol + ' ' + benchA.text + ' (average: ' + escapeHtml(area.benchmark) + ')</span>' +
+            '</div>' +
+            '<p class="detail-sub">What the score is built on. Open one to see its resources.</p>' +
+            '<div class="metric-grid" id="areaMetricGrid"></div>';
+
+          document.getElementById('crumbOverview').addEventListener('click', function () {
+            navigateTo('overview', null, null, null);
+          });
+          document.getElementById('crumbPillar').addEventListener('click', function () {
+            navigateTo('pillar', pArea.id, null, null);
+          });
+
+          var mGrid = document.getElementById('areaMetricGrid');
+          area.metrics.forEach(function (metric) {
+            var toneCls = metric.tone === 'good' ? 'val-good' : metric.tone === 'mid' ? 'val-mid' : metric.tone === 'low' ? 'val-low' : 'val-neutral';
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'glass-card metric-card';
+            btn.dataset.gleanId = 'metric-card-' + area.id + '-' + metric.id;
+            btn.innerHTML =
+              '<span class="metric-card-left">' +
+                '<span class="icon-tile' + (pArea.ink === '#FFFFFF' ? ' light-ink' : '') + '" style="background:' + pArea.color + '">' + getIconSvg(area.icon, 17) + '</span>' +
+                '<span class="card-title">' + escapeHtml(metric.name) + '</span>' +
+              '</span>' +
+              '<span class="metric-val-badge ' + toneCls + '">' + escapeHtml(metric.value) + '</span>';
+            btn.addEventListener('click', function () {
+              navigateTo('metric', pArea.id, area.id, metric.id);
+            });
+            mGrid.appendChild(btn);
+          });
+          return;
+        }
+
+        if (navState.view === 'metric') {
+          var pM = assessmentData.pillars.find(function (p) { return p.id === navState.pillarId; });
+          var aM = assessmentData.areas.find(function (a) { return a.id === navState.areaId; });
+          var mM = aM && aM.metrics.find(function (m) { return m.id === navState.metricId; });
+          if (!pM || !aM || !mM) return;
+
+          col.innerHTML =
+            '<div class="breadcrumbs">' +
+              '<button type="button" class="crumb-btn" id="crumbOverview">Overview</button>' +
+              '<span class="crumb-sep">›</span>' +
+              '<button type="button" class="crumb-btn" id="crumbPillar">' + escapeHtml(pM.name) + '</button>' +
+              '<span class="crumb-sep">›</span>' +
+              '<button type="button" class="crumb-btn" id="crumbArea">' + escapeHtml(aM.name) + '</button>' +
+              '<span class="crumb-sep">›</span>' +
+              '<span class="crumb-current">' + escapeHtml(mM.name) + '</span>' +
+            '</div>' +
+            '<h1 class="detail-title">Resources to go further</h1>' +
+            '<div class="resource-stack">' +
+              '<button type="button" class="glass-card" id="resOpenAdmin">' +
+                '<span class="resource-icon-tile">' + getIconSvg('external', 19) + '</span>' +
+                '<span class="card-text-col">' +
+                  '<div class="card-title">Open in Docebo Admin</div>' +
+                  '<div class="card-desc">Navigate directly to configure ' + escapeHtml(mM.name) + '</div>' +
+                '</span>' +
+              '</button>' +
+              '<button type="button" class="glass-card" id="resHelpGuide">' +
+                '<span class="resource-icon-tile">' + getIconSvg('doc', 19) + '</span>' +
+                '<span class="card-text-col">' +
+                  '<div class="card-title">Administration Guide</div>' +
+                  '<div class="card-desc">Docebo Help Center Article</div>' +
+                '</span>' +
+              '</button>' +
+            '</div>';
+
+          document.getElementById('crumbOverview').addEventListener('click', function () {
+            navigateTo('overview', null, null, null);
+          });
+          document.getElementById('crumbPillar').addEventListener('click', function () {
+            navigateTo('pillar', pM.id, null, null);
+          });
+          document.getElementById('crumbArea').addEventListener('click', function () {
+            navigateTo('area', pM.id, aM.id, null);
+          });
+          document.getElementById('resOpenAdmin').addEventListener('click', function () {
+            openDoceboUrl(mM.adminPath || aM.adminPath);
+          });
+          document.getElementById('resHelpGuide').addEventListener('click', function () {
+            openDoceboUrl(mM.helpUrl || aM.helpUrl);
+          });
+        }
+      }
+
+      /* =========================================================================
+         11. SCREEN MANAGEMENT & EVENT WIRING
+         ========================================================================= */
+      function showScreen(name) {
+        document.getElementById('connectScreen').classList.toggle('hidden', name !== 'connect');
+        document.getElementById('loadingScreen').classList.toggle('hidden', name !== 'loading');
+        document.getElementById('dashboardScreen').classList.toggle('hidden', name !== 'dashboard');
+      }
+
+      function showConnectAlert(msg) {
+        var el = document.getElementById('connectAlert');
+        el.textContent = msg;
+        el.classList.remove('hidden');
+      }
+
+      function clearConnectAlert() {
+        var el = document.getElementById('connectAlert');
+        el.textContent = '';
+        el.classList.add('hidden');
+      }
+
+      function setConnectBusy(busy) {
+        var btn = document.getElementById('btnConnect');
+        btn.disabled = busy;
+        btn.textContent = busy ? 'Connecting...' : (authMode === 'manual' ? 'Analyze with Token' : 'Connect to Docebo');
+      }
+
+      function applyAuthModeUi() {
+        var isManual = authMode === 'manual';
+        document.getElementById('clientIdGroup').classList.toggle('hidden', isManual || (isDoceboContext && Boolean(paramClientId)));
+        document.getElementById('manualTokenGroup').classList.toggle('hidden', !isManual);
+        document.getElementById('btnConnect').textContent = isManual ? 'Analyze with Token' : 'Connect to Docebo';
+        document.getElementById('btnToggleAuthMode').textContent = isManual ? 'Use Connect popup instead' : 'Paste a token instead';
+      }
+
+      function init() {
+        initViewportBandObserver();
+
+        var inputPlatform = document.getElementById('inputPlatform');
+        var inputClientId = document.getElementById('inputClientId');
+        if (detectedPlatform) {
+          inputPlatform.value = detectedPlatform;
+          if (platformLocked) inputPlatform.readOnly = true;
+        }
+        if (paramClientId) {
+          inputClientId.value = paramClientId;
+        }
+
+        // In standalone mode without client_id, default to manual fallback cleanly while keeping OAuth available
+        if (!isDoceboContext && !paramClientId) {
+          authMode = 'manual';
+        }
+        applyAuthModeUi();
+        updateHeaderSession();
+
+        if (window.__DOCEBO_OAUTH_ORPHAN__) {
+          showConnectAlert(window.__DOCEBO_OAUTH_ORPHAN__);
+        }
+
+        document.getElementById('btnConnect').addEventListener('click', function () {
+          if (authMode === 'manual') startManualConnect();
+          else startOAuthPopup();
+        });
+
+        document.getElementById('btnDemo').addEventListener('click', function () {
+          clearConnectAlert();
+          runDemoAssessment();
+        });
+
+        document.getElementById('btnToggleAuthMode').addEventListener('click', function () {
+          clearConnectAlert();
+          authMode = authMode === 'oauth' ? 'manual' : 'oauth';
+          applyAuthModeUi();
+        });
+
+        document.getElementById('btnRefresh').addEventListener('click', function () {
+          if (isDemoMode) runDemoAssessment();
+          else if (accessToken) runLiveAssessment();
+        });
+
+        document.getElementById('btnDisconnect').addEventListener('click', function () {
+          disconnectClean('');
+        });
+
+        // Enter key support without native <form>
+        ['inputPlatform', 'inputClientId', 'inputManualToken'].forEach(function (id) {
+          document.getElementById(id).addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              document.getElementById('btnConnect').click();
+            }
+          });
+        });
+
+        logDebug('Initialized (framed=' + isFramed + ', doceboContext=' + isDoceboContext + ')');
+      }
+
+      /* =========================================================================
+         12. GLEAN ARTIFACT REVEAL & PDF EXPORT BOILERPLATE
+         ========================================================================= */
+      window.gleanArtifact = {
+        revealElement: function (stableElementId) {
+          return new Promise(function (resolve) {
+            if (!stableElementId) { resolve(); return; }
+            if (stableElementId === 'connect-screen' || stableElementId === 'connect-card') {
+              showScreen('connect');
+            } else if (stableElementId.indexOf('pillar-card-') === 0 && assessmentData) {
+              showScreen('dashboard');
+              navigateTo('overview', null, null, null);
+            } else if (stableElementId.indexOf('area-card-') === 0 && assessmentData) {
+              var aId = stableElementId.replace('area-card-', '');
+              var foundA = assessmentData.areas.find(function (x) { return x.id === aId; });
+              if (foundA) { showScreen('dashboard'); navigateTo('pillar', foundA.pillarId, null, null); }
+            }
+            setTimeout(resolve, 120);
+          });
+        }
+      };
+
+      if (window.GleanBridge) {
+        window.GleanBridge.postMessage({
+          actionId: 'export-pdf',
+          type: 'glean-add-menu',
+          metadata: { label: 'Export as PDF', icon: 'export' }
+        });
+        window.GleanBridge.onMessage('action', function (data) {
+          if (data && data.actionId === 'export-pdf') window.print();
+        });
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>
