@@ -767,32 +767,39 @@
     html, body {
       margin: 0;
       padding: 0;
-      background: var(--artifact-bg-page);
-      color: var(--artifact-text-on-light);
+      background: var(--artifact-stage-bg);
+      color: var(--artifact-text-on-dark);
       font-family: var(--artifact-font-ui);
       -webkit-font-smoothing: antialiased;
       min-height: 100%;
+      width: 100%;
     }
 
     body {
-      padding: 16px;
+      padding: 0;
+      min-height: 100vh;
     }
 
     .app-shell {
-      max-width: 1240px;
-      margin: 0 auto;
+      width: 100%;
+      min-height: 100vh;
+      margin: 0;
       position: relative;
+      display: flex;
+      flex-direction: column;
     }
 
-    /* Main Visual Stage (matches screenshot proportions & deep Docebo Navy/Violet aesthetic) */
+    /* Full-bleed Visual Stage */
     .stage {
-      background: var(--artifact-stage-bg);
+      background: transparent;
       color: var(--artifact-text-on-dark);
-      border-radius: var(--artifact-radius-stage);
-      box-shadow: var(--artifact-shadow-stage);
-      min-height: 680px;
+      border-radius: 0;
+      box-shadow: none;
+      min-height: 100vh;
+      width: 100%;
+      flex: 1;
       position: relative;
-      overflow: hidden;
+      overflow-x: hidden;
       display: flex;
       flex-direction: column;
     }
@@ -2495,8 +2502,9 @@
           var username = d.username || d.userid || d.email || 'Signed-in Admin';
           var level = (d.user_level || d.level || '').toLowerCase();
 
-          // Admin-only enforcement: target users are Superadmins (godadmin)
-          if (level === 'user' || (level && level !== 'godadmin')) {
+          // Admin-only enforcement: target users are Superadmins (godadmin / super_admin / superadmin)
+          var SUPERADMIN_LEVELS = ['godadmin', 'super_admin', 'superadmin'];
+          if (level === 'user' || (level && SUPERADMIN_LEVELS.indexOf(level) === -1)) {
             disconnectClean('This app is restricted to Docebo Superadmins. Your account (' + username + ') has user level "' + level + '".');
             return;
           }
