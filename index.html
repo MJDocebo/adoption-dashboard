@@ -980,9 +980,9 @@
       z-index: 3;
       flex: 1;
       display: grid;
-      grid-template-columns: minmax(340px, 1.04fr) minmax(360px, 1fr);
-      gap: 24px;
-      padding: 12px 36px 36px;
+      grid-template-columns: minmax(460px, 1.18fr) minmax(400px, 0.92fr);
+      gap: 32px;
+      padding: 8px 48px 36px;
       align-items: center;
     }
 
@@ -1213,25 +1213,30 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      min-height: 540px;
+      min-height: min(78vh, 720px);
     }
 
     .wheel-viewport {
-      width: 100%;
-      max-width: 540px;
+      width: min(76vh, 720px);
+      max-width: 100%;
       aspect-ratio: 1 / 1;
       position: relative;
-      transition: transform 0.65s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.45s ease;
+      transition: transform 0.78s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.45s ease;
       transform-origin: center center;
+      will-change: transform, opacity;
+    }
+
+    .wheel-viewport.mode-pillar {
+      transform: translateX(-11%) scale(1.24);
     }
 
     .wheel-viewport.mode-area {
-      transform: translateX(-14%) scale(1.18);
+      transform: translateX(-25%) scale(1.56);
     }
 
     .wheel-viewport.mode-metric {
-      opacity: 0.14;
-      transform: translateX(-12%) scale(1.08);
+      opacity: 0.13;
+      transform: translateX(-20%) scale(1.38);
       pointer-events: none;
     }
 
@@ -1243,13 +1248,25 @@
     }
 
     .wheel-rotator {
-      transition: transform 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+      transition: transform 0.78s cubic-bezier(0.22, 1, 0.36, 1);
       transform-origin: 300px 300px;
+      will-change: transform;
+    }
+
+    .wheel-counter-rot {
+      transition: transform 0.78s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.34s ease;
+      transform-box: fill-box;
+      transform-origin: center center;
+    }
+
+    .wheel-bench-group {
+      pointer-events: none;
+      transition: opacity 0.42s ease;
     }
 
     .wheel-wedge {
       cursor: pointer;
-      transition: opacity 0.32s ease, filter 0.22s ease, stroke-width 0.22s ease;
+      transition: opacity 0.4s ease, filter 0.25s ease, stroke 0.3s ease, stroke-width 0.3s ease;
     }
 
     .wheel-wedge:hover {
@@ -1258,7 +1275,7 @@
 
     .wheel-pillar-wedge {
       cursor: pointer;
-      transition: opacity 0.32s ease, filter 0.22s ease;
+      transition: opacity 0.4s ease, filter 0.25s ease;
     }
 
     .wheel-pillar-wedge:hover {
@@ -1266,39 +1283,52 @@
     }
 
     .wheel-dimmed {
-      opacity: 0.22 !important;
+      opacity: 0.20 !important;
+    }
+
+    .wheel-hidden-label {
+      opacity: 0 !important;
     }
 
     .wheel-selected-outline {
       stroke: #FFFFFF !important;
-      stroke-width: 2.5px !important;
-      filter: drop-shadow(0 0 12px rgba(255, 255, 255, 0.35));
+      stroke-width: 2.6px !important;
+      filter: drop-shadow(0 0 14px rgba(255, 255, 255, 0.42));
     }
 
     .wheel-label-group {
       pointer-events: none;
-      transition: opacity 0.3s ease;
+      transition: opacity 0.35s ease;
     }
 
     .wheel-label-title {
       font-family: var(--artifact-font-ui);
-      font-size: 11px;
+      font-size: 10.8px;
       font-weight: 700;
       fill: #FFFFFF;
     }
 
     .wheel-label-sub {
       font-family: var(--artifact-font-ui);
-      font-size: 10px;
+      font-size: 9.8px;
       font-weight: 500;
       fill: rgba(255, 255, 255, 0.76);
     }
 
     .pillar-label-text {
       font-family: var(--artifact-font-ui);
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 700;
       pointer-events: none;
+    }
+
+    @keyframes detailFadeIn {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .detail-animate {
+      animation: detailFadeIn 0.34s cubic-bezier(0.22, 1, 0.36, 1);
     }
 
     .center-hub-circle {
@@ -1760,6 +1790,7 @@
       .visual-col {
         min-height: 380px;
       }
+      .wheel-viewport.mode-pillar,
       .wheel-viewport.mode-area {
         transform: scale(1.04);
       }
@@ -1891,7 +1922,6 @@
 
           <div class="cta-row">
             <button type="button" class="primary-cta" id="btnConnect">Connect to Docebo</button>
-            <button type="button" class="ghost-btn" id="btnDemo">Preview Demo</button>
             <button type="button" class="link-toggle" id="btnToggleAuthMode">Paste a token instead</button>
           </div>
 
@@ -1974,7 +2004,6 @@
       // Access token lives ONLY in this closure (never localStorage / sessionStorage / exports)
       var accessToken = '';
       var authMode = 'oauth'; // 'oauth' | 'manual'
-      var isDemoMode = false;
       var sessionUser = null;
       var activePlatformOrigin = detectedPlatform;
       var pendingOAuthState = '';
@@ -2493,7 +2522,6 @@
 
       async function handleTokenAcquired(token) {
         accessToken = token;
-        isDemoMode = false;
         setConnectBusy(true);
 
         try {
@@ -2539,8 +2567,9 @@
       function disconnectClean(alertMsg) {
         accessToken = '';
         sessionUser = null;
-        isDemoMode = false;
         assessmentData = null;
+        wheelDom = null;
+        currentWheelAngle = 0;
         setConnectBusy(false);
         updateHeaderSession();
         showScreen('connect');
@@ -2555,15 +2584,7 @@
         var btnRef = document.getElementById('btnRefresh');
         var btnDis = document.getElementById('btnDisconnect');
 
-        if (isDemoMode) {
-          dot.classList.remove('disconnected');
-          badge.textContent = 'Demo Mode';
-          pill.innerHTML = '<span>Sample Tenant</span><span class="role-tag">Demo</span>';
-          pill.classList.remove('hidden');
-          btnRef.classList.remove('hidden');
-          btnDis.classList.remove('hidden');
-          btnDis.textContent = 'Exit Demo';
-        } else if (sessionUser && accessToken) {
+        if (sessionUser && accessToken) {
           dot.classList.remove('disconnected');
           badge.textContent = activePlatformOrigin.replace(/^https:\/\//, '');
           pill.innerHTML = '<span>' + escapeHtml(sessionUser.username) + '</span><span class="role-tag">Superadmin</span>';
@@ -2881,138 +2902,6 @@
       }
 
       /* =========================================================================
-         7. DEMO DATASET (Matches Screenshot 1-4 Structure for Instant Preview)
-         ========================================================================= */
-      function buildDemoAreas() {
-        var demoMap = {
-          'content-organization': {
-            level: 'High', score: 88,
-            metrics: [
-              { id: 'catalogs', name: 'Catalogs', value: '12', tone: 'good', source: 'Demo: GET /learn/v1/catalog_content/internal/preview', adminPath: '/learn/catalog', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083840-Creating-and-managing-course-catalogs' },
-              { id: 'learning-plans', name: 'Learning Plans', value: '18', tone: 'good', source: 'Demo: GET /learningplan/v1/learningplans', adminPath: '/learningplan/manage', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083800-Creating-and-managing-learning-plans' },
-              { id: 'multilingual', name: 'Multilingual', value: '4 languages', tone: 'good', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/manage/localization', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020084000-Managing-languages-with-the-Localization-Tool' }
-            ]
-          },
-          'content-mix': {
-            level: 'Medium', score: 62,
-            metrics: [
-              { id: 'elearning', name: 'E-Learning / SCORM', value: '84', tone: 'good', source: 'Demo: GET /learn/v1/courses', adminPath: '/course/manage', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083660-Managing-courses' },
-              { id: 'ilt', name: 'ILT / VILT Courses', value: '14', tone: 'good', source: 'Demo: GET /learn/v1/courses', adminPath: '/course/manage', helpUrl: 'https://help.docebo.com/hc/en-us/articles/4429112584978-Creating-and-managing-ILT-and-VILT-courses' },
-              { id: 'assets', name: 'Coach & Share Assets', value: '0', tone: 'low', source: 'Demo: GET /share/v1/admin/assets', adminPath: '/share/assets', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124759-Managing-informal-learning-assets' }
-            ]
-          },
-          'interactive-content': {
-            level: 'Low', score: 22,
-            metrics: [
-              { id: 'role-play', name: 'AI Role Play', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/27383354359058-Using-AI-roleplay-in-Creator' },
-              { id: 'creator-games', name: 'Creator Games', value: 'No', tone: 'low', source: 'Demo: Creator lesson check', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/26032328516114-Editing-lessons-with-the-Creator-tool' },
-              { id: 'code-blocks', name: 'Code Blocks', value: 'No', tone: 'low', source: 'Demo: Creator lesson check', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/26032328516114-Editing-lessons-with-the-Creator-tool' },
-              { id: 'podcasts', name: 'Audio / Podcasts', value: 'No', tone: 'low', source: 'Demo: Creator lesson check', adminPath: '/learn/repository', helpUrl: 'https://help.docebo.com/hc/en-us/articles/22017806044946-Creating-and-managing-Creator-lessons' }
-            ]
-          },
-          'collaborative-content': {
-            level: 'Medium', score: 55,
-            metrics: [
-              { id: 'channels', name: 'Channels', value: '6', tone: 'good', source: 'Demo: GET /share/v1/admin/channels', adminPath: '/share/channels', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124779-Creating-and-managing-channels' },
-              { id: 'communities', name: 'Communities', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/communities', helpUrl: 'https://help.docebo.com/hc/en-us/categories/1500001425922-Communities-and-social-learning' }
-            ]
-          },
-          'access-navigation': {
-            level: 'High', score: 85,
-            metrics: [
-              { id: 'sso', name: 'SSO', value: 'Azure AD', tone: 'neutral', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/pages/admin/sso', helpUrl: 'https://help.docebo.com/hc/en-us/sections/360005441820-Single-Sign-On-SSO' },
-              { id: 'general-nav', name: 'Custom Menus', value: '5', tone: 'good', source: 'Demo: GET /pages/v1/menus', adminPath: '/pages/admin/manage-menus', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020081140-Managing-custom-menus' },
-              { id: 'mobile-exp', name: 'Mobile Experience', value: 'Mobile Responsive', tone: 'neutral', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/pages/admin/mobile', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020127999-Managing-the-Go-Learn-mobile-app' },
-              { id: 'companion', name: 'Docebo Companion', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/pages/admin/companion', helpUrl: 'https://help.docebo.com/hc/en-us/articles/33181993176210' }
-            ]
-          },
-          'interface-branding': {
-            level: 'Medium', score: 60,
-            metrics: [
-              { id: 'signin-branding', name: 'Sign-in & Logo', value: 'Branded', tone: 'good', source: 'Demo: GET /visual-experience-engine/v1/branding', adminPath: '/pages/admin/branding', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124659-Configuring-the-branding-look-and-feel-of-your-platform' },
-              { id: 'widget-pages', name: 'Custom Widget Pages', value: '4', tone: 'good', source: 'Demo: GET /pages/v1/pages', adminPath: '/pages/admin/manage-pages', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020081160-Managing-widget-pages' },
-              { id: 'custom-css', name: 'Custom Styles (CSS)', value: 'No', tone: 'mid', source: 'Demo: GET /visual-experience-engine/v1/branding', adminPath: '/pages/admin/branding', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124659-Configuring-the-branding-look-and-feel-of-your-platform' }
-            ]
-          },
-          'certification-recognition': {
-            level: 'High', score: 86,
-            metrics: [
-              { id: 'certifications', name: 'Certifications', value: '9', tone: 'good', source: 'Demo: GET /learn/v1/certification', adminPath: '/learn/certifications', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020083820-Managing-certifications-and-retraining' },
-              { id: 'gamification', name: 'Gamification App', value: 'Active', tone: 'good', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/share/gamification', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020125679-Activating-and-managing-the-Gamification-app' },
-              { id: 'badges', name: 'Badges Configured', value: '16', tone: 'good', source: 'Demo: GET /share/v1/gamification/badges', adminPath: '/share/gamification', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020125679-Activating-and-managing-the-Gamification-app' }
-            ]
-          },
-          'personalized-experience': {
-            level: 'Medium', score: 62,
-            metrics: [
-              { id: 'multidomain', name: 'Extended Enterprise', value: '2 domains', tone: 'good', source: 'Demo: GET /manage/v1/multidomain', adminPath: '/manage/multidomain', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126339-Managing-the-Extended-Enterprise-app' },
-              { id: 'user-fields', name: 'User Additional Fields', value: '7', tone: 'good', source: 'Demo: GET /manage/v1/user_fields', adminPath: '/manage/user-fields', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020084040-Creating-and-managing-user-additional-fields' },
-              { id: 'personalized-pages', name: 'Targeted Pages', value: '3', tone: 'mid', source: 'Demo: GET /pages/v1/pages', adminPath: '/pages/admin/manage-pages', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020081160-Managing-widget-pages' }
-            ]
-          },
-          'ease-of-report-access': {
-            level: 'Low', score: 25,
-            metrics: [
-              { id: 'custom-reports', name: 'New Custom Reports', value: '1', tone: 'low', source: 'Demo: GET /analytics/v1/reports', adminPath: '/analytics/reports', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126499-Creating-and-managing-custom-reports' },
-              { id: 'query-builder', name: 'Query Builder Types', value: '0', tone: 'low', source: 'Demo: GET /analytics/v1/custom-report-types/active', adminPath: '/analytics/reports', helpUrl: 'https://help.docebo.com/hc/en-us/articles/18049540519570-Query-Builder-v2' }
-            ]
-          },
-          'evaluation-signals': {
-            level: 'Low', score: 30,
-            metrics: [
-              { id: 'completion-tracking', name: 'Completion / Attendance', value: 'Basic', tone: 'mid', source: 'Demo: GET /learn/v1/enrollments', adminPath: '/analytics/reports', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124919-Managing-surveys' },
-              { id: 'satisfaction-surveys', name: 'Evaluation Reports', value: '0', tone: 'low', source: 'Demo: GET /report/v1/report', adminPath: '/analytics/reports', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020124919-Managing-surveys' }
-            ]
-          },
-          'impact-assessment': {
-            level: 'Low', score: 15,
-            metrics: [
-              { id: 'skills-groups', name: 'Skill Groups', value: '0', tone: 'low', source: 'Demo: GET /skill/v1/skillgroups', adminPath: '/skills/manage', helpUrl: 'https://help.docebo.com/hc/en-us/categories/4406110808850-Skills' },
-              { id: 'learning-eval', name: 'Learning Evaluation', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/learning-evaluation', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020128559-Learning-Evaluation-Overview' }
-            ]
-          },
-          'roi': {
-            level: 'Low', score: 18,
-            metrics: [
-              { id: 'advanced-insights', name: 'Advanced Insights / Data', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/analytics/dashboards', helpUrl: 'https://help.docebo.com/hc/en-us/articles/12231370602130-The-Usage-dashboard' },
-              { id: 'roi-attribution', name: 'Business ROI Attribution', value: 'Manual check', tone: 'neutral', source: 'No public API — review with CSM', adminPath: '/analytics/dashboards', helpUrl: 'https://help.docebo.com/hc/en-us/articles/12231370602130-The-Usage-dashboard' }
-            ]
-          },
-          'notifications': {
-            level: 'Low', score: 24,
-            metrics: [
-              { id: 'notif-count', name: '# Notifications', value: '2', tone: 'low', source: 'Demo: GET /notifications/v1/notifications', adminPath: '/notifications/manage', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126259-Configuring-notifications' }
-            ]
-          },
-          'audience-enrollment': {
-            level: 'Medium', score: 58,
-            metrics: [
-              { id: 'auto-groups', name: '# Automatic Groups', value: '6 of 14', tone: 'good', source: 'Demo: GET /manage/v1/group', adminPath: '/manage/groups', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020084100-Managing-groups' },
-              { id: 'enrollment-rules', name: '# Enrollment Rules', value: '2', tone: 'mid', source: 'Demo: GET /manage/v1/enrollment_rules', adminPath: '/manage/enrollment-rules', helpUrl: 'https://help.docebo.com/hc/en-us/articles/360020126419-Managing-enrollment-rules' }
-            ]
-          },
-          'ai-agents': {
-            level: 'Low', score: 15,
-            metrics: [
-              { id: 'ai-assistant', name: 'AI Assistant / AgentHub', value: 'No', tone: 'low', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/ai/agents', helpUrl: 'https://help.docebo.com/hc/en-us/articles/31318530800786-AI-credit-system-overview' }
-            ]
-          },
-          'integration-apis': {
-            level: 'Medium', score: 58,
-            metrics: [
-              { id: 'webhooks', name: 'Active Webhooks', value: '3', tone: 'good', source: 'Demo: GET /notifications/v1/webhooks', adminPath: '/manage/webhooks', helpUrl: 'https://developer.docebo.com/docs/creating-and-managing-webhooks' },
-              { id: 'connectors', name: 'Connectors / Integrations', value: 'Active', tone: 'good', source: 'Demo: GET /manage/v1/site/bootstrap', adminPath: '/manage/integrations', helpUrl: 'https://help.docebo.com/hc/en-us/categories/360002495839-Integrations' },
-              { id: 'content-partners', name: 'Content Partners', value: '0', tone: 'mid', source: 'Demo: GET /manage/v1/contentpartners', adminPath: '/manage/content-partners', helpUrl: 'https://help.docebo.com/hc/en-us/categories/360002495839-Integrations' }
-            ]
-          }
-        };
-
-        return AREAS_DEF.map(function (def) {
-          return Object.assign({}, def, demoMap[def.id]);
-        });
-      }
-
-      /* =========================================================================
          8. BAR-CHART-TO-WHEEL MORPH ANIMATION
          ========================================================================= */
       var SVG_NS = 'http://www.w3.org/2000/svg';
@@ -3194,28 +3083,6 @@
         finishAssessment(results, activePlatformOrigin.replace(/^https:\/\//, ''));
       }
 
-      async function runDemoAssessment() {
-        isDemoMode = true;
-        updateHeaderSession();
-        showScreen('loading');
-        initMorphBarChart();
-        document.getElementById('loadingTitle').textContent = 'Simulating live API assessment';
-        document.getElementById('loadingProgressFill').style.width = '0%';
-
-        var demoAreas = buildDemoAreas();
-        for (var i = 0; i < demoAreas.length; i++) {
-          var a = demoAreas[i];
-          document.getElementById('loadingStatus').textContent = (i + 1) + ' / 16 · ' + a.name + ' (' + a.apiLabel.split(',')[0] + ')';
-          growMorphBar(i, a.level);
-          document.getElementById('loadingProgressFill').style.width = Math.round(((i + 1) / demoAreas.length) * 100) + '%';
-          await new Promise(function (r) { setTimeout(r, 95); });
-        }
-
-        document.getElementById('loadingStatus').textContent = 'Wrapping optimization wheel...';
-        await animateBarsToCircle(demoAreas);
-        finishAssessment(demoAreas, 'Sample Docebo Tenant (Demo)');
-      }
-
       function finishAssessment(areas, platformLabel) {
         var pillarsWithStats = PILLARS.map(function (p) {
           var pAreas = areas.filter(function (a) { return a.pillarId === p.id; });
@@ -3237,7 +3104,9 @@
         };
 
         navState = { view: 'overview', pillarId: null, areaId: null, metricId: null };
+        currentWheelAngle = 0;
         showScreen('dashboard');
+        buildWheelDom();
         renderDashboard();
       }
 
@@ -3271,41 +3140,58 @@
         return 'M ' + p1.x.toFixed(2) + ' ' + p1.y.toFixed(2) + ' A ' + r + ' ' + r + ' 0 ' + large + ' 1 ' + p2.x.toFixed(2) + ' ' + p2.y.toFixed(2);
       }
 
-      function computeWheelRotation() {
+      var wheelDom = null;
+      var currentWheelAngle = 0;
+
+      function shortestRotationTarget(currentDeg, targetDeg) {
+        var delta = ((targetDeg - currentDeg) % 360 + 540) % 360 - 180;
+        return currentDeg + delta;
+      }
+
+      function wrapTwoLines(text, maxChars) {
+        if (text.length <= maxChars) return [text];
+        var words = text.split(' ');
+        var line1 = '';
+        var line2 = '';
+        for (var i = 0; i < words.length; i++) {
+          var candidate = line1 ? (line1 + ' ' + words[i]) : words[i];
+          if (candidate.length <= maxChars || !line1) {
+            line1 = candidate;
+          } else {
+            line2 = words.slice(i).join(' ');
+            break;
+          }
+        }
+        return line2 ? [line1, line2] : [line1];
+      }
+
+      function computeWheelTargetAngle() {
         if (navState.view === 'overview') return 0;
         if (navState.view === 'pillar') {
           var pIdx = PILLARS.findIndex(function (p) { return p.id === navState.pillarId; });
           if (pIdx < 0) return 0;
-          var pillarMid = PILLARS[pIdx].startAngle + 45;
-          return -pillarMid; // Rotate so selected pillar centers at 0 deg (3 o'clock)
+          return -(PILLARS[pIdx].startAngle + 45);
         }
         if (navState.view === 'area' || navState.view === 'metric') {
           var aIdx = AREAS_DEF.findIndex(function (a) { return a.id === navState.areaId; });
           if (aIdx < 0) return 0;
-          var areaMid = -90 + aIdx * 22.5 + 11.25;
-          return -areaMid; // Rotate so selected area wedge sits dead-center at 3 o'clock
+          return -(-90 + aIdx * 22.5 + 11.25);
         }
         return 0;
       }
 
-      function renderWheel() {
+      function buildWheelDom() {
         if (!assessmentData) return;
         var svg = document.getElementById('wheelSvg');
-        var viewport = document.getElementById('wheelViewport');
-        viewport.className = 'wheel-viewport' +
-          (navState.view === 'area' ? ' mode-area' : '') +
-          (navState.view === 'metric' ? ' mode-metric' : '');
-
         var cx = 300, cy = 300;
         var rHub = 64;
         var rPillarIn = 70, rPillarOut = 152;
         var rAreaIn = 158, rAreaMax = 224;
-        var rotDeg = computeWheelRotation();
 
         svg.innerHTML = '';
 
         // Subtle concentric orbit rings
-        [244, 272].forEach(function (r, idx) {
+        [244, 274].forEach(function (r, idx) {
           svg.appendChild(elSvg('circle', {
             cx: cx, cy: cy, r: r,
             fill: 'none',
@@ -3317,16 +3203,18 @@
 
         var rotator = elSvg('g', {
           class: 'wheel-rotator',
-          style: 'transform: rotate(' + rotDeg + 'deg);'
+          style: 'transform: rotate(0deg);'
         });
 
-        // 1. Inner 4 Pillar Quadrants
+        var pillarEls = {};
+        var areaEls = {};
+
+        // 1. Inner 4 Pillar Quadrants (persistent DOM so CSS transitions animate smoothly)
         assessmentData.pillars.forEach(function (pillar) {
-          var isDim = (navState.view === 'pillar' || navState.view === 'area') && navState.pillarId !== pillar.id;
           var wedge = elSvg('path', {
             d: describeArcWedge(cx, cy, rPillarIn, rPillarOut, pillar.startAngle + 1.2, pillar.startAngle + 88.8),
             fill: pillar.color,
-            class: 'wheel-pillar-wedge' + (isDim ? ' wheel-dimmed' : ''),
+            class: 'wheel-pillar-wedge',
             'data-pillar-id': pillar.id
           });
           wedge.addEventListener('click', function () {
@@ -3334,56 +3222,65 @@
           });
           rotator.appendChild(wedge);
 
-          // Counter-rotated pillar label inside quadrant
           var midDeg = pillar.startAngle + 45;
           var pos = polarToCartesian(cx, cy, (rPillarIn + rPillarOut) / 2, midDeg);
-          var gLbl = elSvg('g', {
-            transform: 'translate(' + pos.x.toFixed(1) + ',' + pos.y.toFixed(1) + ') rotate(' + (-rotDeg) + ')',
-            class: isDim ? 'wheel-dimmed' : ''
+          var posWrap = elSvg('g', {
+            transform: 'translate(' + pos.x.toFixed(1) + ',' + pos.y.toFixed(1) + ')'
           });
-          var words = pillar.name.split(' ');
-          var line1 = words.length > 2 ? words.slice(0, 2).join(' ') : words[0];
-          var line2 = words.length > 2 ? words.slice(2).join(' ') : (words[1] || '');
-          var t1 = elSvg('text', { x: 0, y: line2 ? -2 : 4, 'text-anchor': 'middle', fill: pillar.ink, class: 'pillar-label-text' });
-          t1.textContent = line1;
-          gLbl.appendChild(t1);
-          if (line2) {
-            var t2 = elSvg('text', { x: 0, y: 12, 'text-anchor': 'middle', fill: pillar.ink, class: 'pillar-label-text' });
-            t2.textContent = line2;
-            gLbl.appendChild(t2);
+          var counterG = elSvg('g', {
+            class: 'wheel-counter-rot',
+            style: 'transform: rotate(0deg);'
+          });
+
+          // Pillar icon inside quadrant
+          var iconG = elSvg('g', {
+            transform: 'translate(-9, -24)',
+            color: pillar.ink
+          });
+          iconG.innerHTML = getIconSvg(pillar.icon, 18);
+          counterG.appendChild(iconG);
+
+          var pLines = wrapTwoLines(pillar.name, 14);
+          var t1 = elSvg('text', { x: 0, y: 6, 'text-anchor': 'middle', fill: pillar.ink, class: 'pillar-label-text' });
+          t1.textContent = pLines[0];
+          counterG.appendChild(t1);
+          if (pLines[1]) {
+            var t2 = elSvg('text', { x: 0, y: 19, 'text-anchor': 'middle', fill: pillar.ink, class: 'pillar-label-text' });
+            t2.textContent = pLines[1];
+            counterG.appendChild(t2);
           }
-          rotator.appendChild(gLbl);
+
+          posWrap.appendChild(counterG);
+          rotator.appendChild(posWrap);
+
+          pillarEls[pillar.id] = { wedge: wedge, counterG: counterG };
         });
 
-        // 2. Outer 16 Area Wedges
+        // 2. Outer 16 Area Wedges (persistent DOM)
         assessmentData.areas.forEach(function (area, idx) {
           var pillar = PILLARS.find(function (p) { return p.id === area.pillarId; });
           var startDeg = -90 + idx * 22.5 + 1.1;
           var endDeg = -90 + (idx + 1) * 22.5 - 1.1;
+          var mid = (startDeg + endDeg) / 2;
           var rVal = rAreaIn + Math.round(LEVEL_RATIO[area.level] * (rAreaMax - rAreaIn));
-          var isSelectedArea = navState.view === 'area' && navState.areaId === area.id;
-          var isDim = (navState.view === 'pillar' && navState.pillarId !== area.pillarId) ||
-                      (navState.view === 'area' && navState.areaId !== area.id);
 
-          // Full slot backdrop track
           var track = elSvg('path', {
             d: describeArcWedge(cx, cy, rAreaIn, rAreaMax, startDeg, endDeg),
             fill: 'rgba(255,255,255,0.06)',
             stroke: 'rgba(255,255,255,0.12)',
             'stroke-width': '1',
-            class: 'wheel-wedge' + (isDim ? ' wheel-dimmed' : '')
+            class: 'wheel-wedge'
           });
           track.addEventListener('click', function () {
             navigateTo('area', area.pillarId, area.id, null);
           });
           rotator.appendChild(track);
 
-          // Filled score wedge
           var fillWedge = elSvg('path', {
             d: describeArcWedge(cx, cy, rAreaIn, rVal, startDeg, endDeg),
             fill: pillar.color,
             'fill-opacity': area.level === 'High' ? '0.96' : area.level === 'Medium' ? '0.78' : '0.52',
-            class: 'wheel-wedge' + (isDim ? ' wheel-dimmed' : '') + (isSelectedArea ? ' wheel-selected-outline' : ''),
+            class: 'wheel-wedge',
             'data-area-id': area.id
           });
           fillWedge.addEventListener('click', function () {
@@ -3391,58 +3288,69 @@
           });
           rotator.appendChild(fillWedge);
 
-          // Dashed benchmark arc (shown in Pillar & Area drill-down views)
-          if (navState.view === 'pillar' || navState.view === 'area') {
-            var rBench = rAreaIn + Math.round(LEVEL_RATIO[area.benchmark] * (rAreaMax - rAreaIn));
-            var benchStrokeBg = elSvg('path', {
-              d: describeArcStroke(cx, cy, rBench, startDeg + 1, endDeg - 1),
-              fill: 'none',
-              stroke: '#070B2B',
-              'stroke-width': '3.5',
-              opacity: isDim ? '0.2' : '0.9'
-            });
-            var benchStroke = elSvg('path', {
-              d: describeArcStroke(cx, cy, rBench, startDeg + 1, endDeg - 1),
-              fill: 'none',
-              stroke: '#FFFFFF',
-              'stroke-width': '2',
-              'stroke-dasharray': '4 3',
-              opacity: isDim ? '0.25' : '0.95'
-            });
-            rotator.appendChild(benchStrokeBg);
-            rotator.appendChild(benchStroke);
+          // Dashed benchmark arc (smoothly fades in during Pillar & Area views)
+          var rBench = rAreaIn + Math.round(LEVEL_RATIO[area.benchmark] * (rAreaMax - rAreaIn));
+          var benchG = elSvg('g', { class: 'wheel-bench-group', opacity: '0' });
+          benchG.appendChild(elSvg('path', {
+            d: describeArcStroke(cx, cy, rBench, startDeg + 1, endDeg - 1),
+            fill: 'none',
+            stroke: '#070B2B',
+            'stroke-width': '3.5'
+          }));
+          benchG.appendChild(elSvg('path', {
+            d: describeArcStroke(cx, cy, rBench, startDeg + 1, endDeg - 1),
+            fill: 'none',
+            stroke: '#FFFFFF',
+            'stroke-width': '2',
+            'stroke-dasharray': '4 3'
+          }));
+          rotator.appendChild(benchG);
+
+          // Outer 2-line wrapped label (counter-rotated smoothly so it stays upright)
+          var lPos = polarToCartesian(cx, cy, 242, mid);
+          var lblPosWrap = elSvg('g', {
+            transform: 'translate(' + lPos.x.toFixed(1) + ',' + lPos.y.toFixed(1) + ')',
+            class: 'wheel-label-group'
+          });
+          var lblCounter = elSvg('g', {
+            class: 'wheel-counter-rot',
+            style: 'transform: rotate(0deg);'
+          });
+          var lines = wrapTwoLines(area.name, 14);
+          var textEls = [];
+          var lt1 = elSvg('text', { x: 0, y: lines.length > 1 ? -6 : 0, class: 'wheel-label-title' });
+          lt1.textContent = lines[0];
+          lblCounter.appendChild(lt1);
+          textEls.push(lt1);
+          if (lines[1]) {
+            var lt2 = elSvg('text', { x: 0, y: 7, class: 'wheel-label-title' });
+            lt2.textContent = lines[1];
+            lblCounter.appendChild(lt2);
+            textEls.push(lt2);
           }
+          var ls = elSvg('text', { x: 0, y: lines.length > 1 ? 20 : 13, class: 'wheel-label-sub' });
+          ls.textContent = area.level;
+          lblCounter.appendChild(ls);
+          textEls.push(ls);
 
-          // Outer Label (keep upright by counter-rotating; show relevant labels per view)
-          var showLabel = navState.view === 'overview' ||
-                          (navState.view === 'pillar' && area.pillarId === navState.pillarId) ||
-                          (navState.view === 'area' && area.id === navState.areaId);
+          lblPosWrap.appendChild(lblCounter);
+          rotator.appendChild(lblPosWrap);
 
-          if (showLabel) {
-            var mid = (startDeg + endDeg) / 2;
-            var worldDeg = ((mid + rotDeg) % 360 + 360) % 360;
-            var rLabel = navState.view === 'area' ? 242 : 244;
-            var lPos = polarToCartesian(cx, cy, rLabel, mid);
-            var anchor = (worldDeg > 100 && worldDeg < 260) ? 'end' : (worldDeg < 80 || worldDeg > 280) ? 'start' : 'middle';
-
-            var lblG = elSvg('g', {
-              transform: 'translate(' + lPos.x.toFixed(1) + ',' + lPos.y.toFixed(1) + ') rotate(' + (-rotDeg) + ')',
-              class: 'wheel-label-group'
-            });
-            var shortName = area.name.length > 18 ? area.name.slice(0, 17) + '…' : area.name;
-            var lt = elSvg('text', { x: 0, y: 0, 'text-anchor': anchor, class: 'wheel-label-title' });
-            lt.textContent = shortName;
-            var ls = elSvg('text', { x: 0, y: 13, 'text-anchor': anchor, class: 'wheel-label-sub' });
-            ls.textContent = area.level;
-            lblG.appendChild(lt);
-            lblG.appendChild(ls);
-            rotator.appendChild(lblG);
-          }
+          areaEls[area.id] = {
+            area: area,
+            midDeg: mid,
+            track: track,
+            fillWedge: fillWedge,
+            benchG: benchG,
+            lblPosWrap: lblPosWrap,
+            lblCounter: lblCounter,
+            textEls: textEls
+          };
         });
 
         svg.appendChild(rotator);
 
-        // 3. Center Hub (does not rotate)
+        // 3. Center Hub (stationary)
         var hub = elSvg('circle', { cx: cx, cy: cy, r: rHub, class: 'center-hub-circle' });
         hub.addEventListener('click', function () {
           navigateTo('overview', null, null, null);
@@ -3451,19 +3359,78 @@
 
         var hubBig = elSvg('text', { x: cx, y: cy + 2, class: 'center-hub-big' });
         var hubSmall = elSvg('text', { x: cx, y: cy + 22, class: 'center-hub-small' });
-
-        if (navState.view === 'overview') {
-          hubBig.setAttribute('font-size', '30');
-          hubBig.textContent = String(assessmentData.lowCount);
-          hubSmall.textContent = 'Low of 16';
-        } else {
-          var activePillar = assessmentData.pillars.find(function (p) { return p.id === navState.pillarId; });
-          hubBig.setAttribute('font-size', '17');
-          hubBig.textContent = activePillar ? activePillar.stageName : '';
-          hubSmall.textContent = activePillar ? ('stage ' + activePillar.stageNum + ' of 4') : '';
-        }
         svg.appendChild(hubBig);
         svg.appendChild(hubSmall);
+
+        wheelDom = {
+          rotator: rotator,
+          pillarEls: pillarEls,
+          areaEls: areaEls,
+          hubBig: hubBig,
+          hubSmall: hubSmall
+        };
+      }
+
+      function renderWheel() {
+        if (!assessmentData) return;
+        if (!wheelDom) buildWheelDom();
+
+        var viewport = document.getElementById('wheelViewport');
+        viewport.className = 'wheel-viewport' +
+          (navState.view === 'pillar' ? ' mode-pillar' : '') +
+          (navState.view === 'area' ? ' mode-area' : '') +
+          (navState.view === 'metric' ? ' mode-metric' : '');
+
+        var targetDeg = computeWheelTargetAngle();
+        currentWheelAngle = shortestRotationTarget(currentWheelAngle, targetDeg);
+
+        wheelDom.rotator.style.transform = 'rotate(' + currentWheelAngle + 'deg)';
+
+        // Update inner pillar quadrants
+        assessmentData.pillars.forEach(function (pillar) {
+          var pEl = wheelDom.pillarEls[pillar.id];
+          var isDim = (navState.view === 'pillar' || navState.view === 'area') && navState.pillarId !== pillar.id;
+          pEl.wedge.classList.toggle('wheel-dimmed', isDim);
+          pEl.counterG.classList.toggle('wheel-dimmed', isDim);
+          pEl.counterG.style.transform = 'rotate(' + (-currentWheelAngle) + 'deg)';
+        });
+
+        // Update outer 16 area wedges, benchmark arcs & labels
+        var showBench = navState.view === 'pillar' || navState.view === 'area';
+        assessmentData.areas.forEach(function (area) {
+          var aEl = wheelDom.areaEls[area.id];
+          var isSelectedArea = navState.view === 'area' && navState.areaId === area.id;
+          var isDim = (navState.view === 'pillar' && navState.pillarId !== area.pillarId) ||
+                      (navState.view === 'area' && navState.areaId !== area.id);
+
+          aEl.track.classList.toggle('wheel-dimmed', isDim);
+          aEl.fillWedge.classList.toggle('wheel-dimmed', isDim);
+          aEl.fillWedge.classList.toggle('wheel-selected-outline', isSelectedArea);
+
+          aEl.benchG.setAttribute('opacity', showBench ? (isDim ? '0.2' : '0.95') : '0');
+
+          var showLabel = navState.view === 'overview' ||
+                          (navState.view === 'pillar' && area.pillarId === navState.pillarId) ||
+                          (navState.view === 'area' && area.id === navState.areaId);
+          aEl.lblPosWrap.classList.toggle('wheel-hidden-label', !showLabel);
+          aEl.lblCounter.style.transform = 'rotate(' + (-currentWheelAngle) + 'deg)';
+
+          var worldDeg = ((aEl.midDeg + currentWheelAngle) % 360 + 360) % 360;
+          var anchor = (worldDeg > 100 && worldDeg < 260) ? 'end' : (worldDeg < 80 || worldDeg > 280) ? 'start' : 'middle';
+          aEl.textEls.forEach(function (te) { te.setAttribute('text-anchor', anchor); });
+        });
+
+        // Update center hub text
+        if (navState.view === 'overview') {
+          wheelDom.hubBig.setAttribute('font-size', '30');
+          wheelDom.hubBig.textContent = String(assessmentData.lowCount);
+          wheelDom.hubSmall.textContent = 'Low of 16';
+        } else {
+          var activePillar = assessmentData.pillars.find(function (p) { return p.id === navState.pillarId; });
+          wheelDom.hubBig.setAttribute('font-size', '17');
+          wheelDom.hubBig.textContent = activePillar ? activePillar.stageName : '';
+          wheelDom.hubSmall.textContent = activePillar ? ('stage ' + activePillar.stageNum + ' of 4') : '';
+        }
       }
 
       /* =========================================================================
@@ -3525,6 +3492,9 @@
       function renderDetailPanel() {
         var col = document.getElementById('detailCol');
         col.innerHTML = '';
+        col.classList.remove('detail-animate');
+        void col.offsetWidth;
+        col.classList.add('detail-animate');
 
         if (navState.view === 'overview') {
           var firstLow = assessmentData.areas.find(function (a) { return a.level === 'Low'; }) || assessmentData.areas[0];
@@ -3777,11 +3747,6 @@
           else startOAuthPopup();
         });
 
-        document.getElementById('btnDemo').addEventListener('click', function () {
-          clearConnectAlert();
-          runDemoAssessment();
-        });
-
         document.getElementById('btnToggleAuthMode').addEventListener('click', function () {
           clearConnectAlert();
           authMode = authMode === 'oauth' ? 'manual' : 'oauth';
@@ -3789,8 +3754,7 @@
         });
 
         document.getElementById('btnRefresh').addEventListener('click', function () {
-          if (isDemoMode) runDemoAssessment();
-          else if (accessToken) runLiveAssessment();
+          if (accessToken) runLiveAssessment();
         });
 
         document.getElementById('btnDisconnect').addEventListener('click', function () {
