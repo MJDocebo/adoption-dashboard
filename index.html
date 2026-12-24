@@ -984,6 +984,47 @@
       gap: 32px;
       padding: 8px 48px 36px;
       align-items: center;
+      transition: gap 0.45s cubic-bezier(0.22, 1, 0.36, 1), max-width 0.45s ease;
+    }
+
+    .stage-body.is-assessing {
+      grid-template-columns: 1fr;
+      justify-items: center;
+    }
+
+    .stage-body.is-assessing .detail-col {
+      display: none;
+    }
+
+    .stage-body.is-assessing .visual-col {
+      flex-direction: column;
+      gap: 10px;
+      width: 100%;
+    }
+
+    .stage-body.mode-metric {
+      grid-template-columns: minmax(380px, 1fr) minmax(380px, 1fr);
+      gap: 36px;
+      max-width: 1120px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    .stage-body.mode-metric .metric-spotlight {
+      justify-content: flex-end;
+      padding-right: 8px;
+    }
+
+    .assess-overlay {
+      text-align: center;
+      max-width: 520px;
+      margin-top: -18px;
+      transition: opacity 0.35s ease, transform 0.35s ease;
+    }
+
+    .assess-overlay.fading {
+      opacity: 0;
+      transform: translateY(8px);
     }
 
     /* Connect View */
@@ -1381,23 +1422,16 @@
       width: 100%;
       max-width: 470px;
       min-height: 250px;
-      border-radius: 18px;
+      border-radius: 20px;
+      border: 2px solid var(--artifact-pink);
       background: linear-gradient(135deg, #060928 0%, #15125A 58%, #34188B 100%);
       padding: 32px 30px;
       display: grid;
       grid-template-columns: 1.15fr 0.85fr;
       align-items: center;
       gap: 16px;
-      box-shadow: 0 0 36px rgba(182, 92, 255, 0.45), inset 0 0 28px rgba(126, 46, 233, 0.28);
+      box-shadow: 0 28px 64px rgba(4, 6, 26, 0.78), 0 0 34px rgba(255, 93, 216, 0.28);
       overflow: hidden;
-    }
-
-    .spotlight-border-svg {
-      position: absolute;
-      inset: -4px;
-      width: calc(100% + 8px);
-      height: calc(100% + 8px);
-      pointer-events: none;
     }
 
     .spotlight-rings {
@@ -1887,7 +1921,7 @@
           <h1 class="connect-heading" data-glean-edit-id="t-4f2c840e">Your platform optimization</h1>
           <p class="connect-sub" id="connectSub" data-skip-annotation>Connect to your Docebo platform to score 16 optimization areas across Content Strategy, User Engagement, Learning Measurement, and Automations &amp; Integrations.</p>
 
-          <div class="field-group">
+          <div class="field-group" id="platformFieldGroup">
             <div class="field-label">
               <span data-glean-edit-id="t-47df3402">Platform URL</span>
               <span class="info-tip-wrap">
@@ -1929,25 +1963,18 @@
         </div>
       </div>
 
-      <!-- Screen 2: Bar-Chart-to-Wheel Loading Animation -->
-      <div class="loading-screen hidden" id="loadingScreen" data-glean-id="loading-screen">
-        <div class="loading-canvas-wrap">
-          <svg id="morphSvg" viewBox="0 0 600 400" aria-label="Collecting platform optimization metrics"></svg>
-        </div>
-        <div class="loading-meta">
-          <h2 class="loading-title" id="loadingTitle" data-skip-annotation>Assessing your Docebo platform</h2>
-          <div class="loading-status" id="loadingStatus" data-skip-annotation>Preparing API calls...</div>
-          <div class="loading-progress-bar">
-            <div class="loading-progress-fill" id="loadingProgressFill"></div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Screen 3: Interactive Optimization Wheel & Drill-Down Panels -->
+      <!-- Screen 2: Interactive Optimization Wheel (also hosts seamless bar-to-circle morph) -->
       <div class="stage-body hidden" id="dashboardScreen" data-glean-id="dashboard-screen">
         <div class="visual-col" data-glean-id="wheel-column">
           <div class="wheel-viewport" id="wheelViewport">
             <svg id="wheelSvg" viewBox="0 0 600 600" role="img" aria-label="Platform optimization wheel"></svg>
+          </div>
+          <div class="assess-overlay hidden" id="assessOverlay" data-skip-annotation>
+            <h2 class="loading-title" id="loadingTitle">Assessing your platform</h2>
+            <div class="loading-status" id="loadingStatus">Preparing assessment...</div>
+            <div class="loading-progress-bar">
+              <div class="loading-progress-fill" id="loadingProgressFill"></div>
+            </div>
           </div>
           <div class="metric-spotlight hidden" id="metricSpotlight" data-glean-id="metric-spotlight" data-skip-annotation></div>
         </div>
@@ -2590,7 +2617,7 @@
           pill.innerHTML = '<span>' + escapeHtml(sessionUser.username) + '</span><span class="role-tag">Superadmin</span>';
           pill.classList.remove('hidden');
           btnRef.classList.remove('hidden');
-          btnDis.classList.remove('hidden');
+          btnDis.classList.toggle('hidden', isDoceboContext);
           btnDis.textContent = 'Disconnect';
         } else {
           dot.classList.add('disconnected');
@@ -2915,34 +2942,66 @@
       }
 
       function initMorphBarChart() {
-        var svg = document.getElementById('morphSvg');
+        wheelDom = null;
+        var svg = document.getElementById('wheelSvg');
+        var viewport = document.getElementById('wheelViewport');
+        viewport.className = 'wheel-viewport';
+        document.getElementById('metricSpotlight').classList.add('hidden');
         svg.innerHTML = '';
 
-        // Baseline
+        // Subtle orbit rings (hidden until morph finishes)
+        var ringsG = elSvg('g', { id: 'morphRevealRings', opacity: '0' });
+        [244, 274].forEach(function (r, idx) {
+          ringsG.appendChild(elSvg('circle', {
+            cx: 300, cy: 300, r: r,
+            fill: 'none',
+            stroke: 'rgba(255,255,255,' + (idx === 0 ? '0.10' : '0.06') + ')',
+            'stroke-dasharray': idx === 0 ? '2 6' : 'none',
+            'stroke-width': '1'
+          }));
+        });
+        svg.appendChild(ringsG);
+
+        // Inner 4 pillar quadrants + center hub (scale & fade in as bars wrap into circle)
+        var coreG = elSvg('g', {
+          id: 'morphRevealCore',
+          opacity: '0',
+          style: 'transform-origin: 300px 300px; transform: scale(0.76);'
+        });
+        PILLARS.forEach(function (pillar) {
+          coreG.appendChild(elSvg('path', {
+            d: describeArcWedge(300, 300, 70, 152, pillar.startAngle + 1.2, pillar.startAngle + 88.8),
+            fill: pillar.color
+          }));
+        });
+        coreG.appendChild(elSvg('circle', { cx: 300, cy: 300, r: 64, class: 'center-hub-circle' }));
+        svg.appendChild(coreG);
+
+        // Baseline for the 16 vertical bars inside the 600x600 wheel canvas
         svg.appendChild(elSvg('line', {
           id: 'morphBaseline',
-          x1: 50, y1: 315, x2: 550, y2: 315,
-          stroke: 'rgba(255,255,255,0.2)',
+          x1: 54, y1: 420, x2: 546, y2: 420,
+          stroke: 'rgba(255,255,255,0.22)',
           'stroke-width': '1.5'
         }));
 
-        var barSlot = 500 / 16;
+        var barSlot = 492 / 16;
         var barW = barSlot - 7;
 
         AREAS_DEF.forEach(function (area, i) {
           var pillar = PILLARS.find(function (p) { return p.id === area.pillarId; });
-          var x = 50 + i * barSlot + 3.5;
+          var x = 54 + i * barSlot + 3.5;
           var path = elSvg('path', {
             id: 'morphBar-' + i,
             fill: pillar.color,
-            'fill-opacity': '0.28',
-            stroke: 'rgba(255,255,255,0.22)',
+            'fill-opacity': '0.26',
+            stroke: 'rgba(255,255,255,0.18)',
             'stroke-width': '1',
-            d: rectToSampledPath(x, 315 - 10, barW, 10)
+            d: rectToSampledPath(x, 420 - 12, barW, 12)
           });
           path.dataset.x = String(x);
           path.dataset.w = String(barW);
-          path.dataset.h = '10';
+          path.dataset.h = '12';
           svg.appendChild(path);
         });
       }
@@ -2989,10 +3048,10 @@
         if (!bar) return;
         var x = parseFloat(bar.dataset.x);
         var w = parseFloat(bar.dataset.w);
-        var targetH = Math.round(LEVEL_RATIO[level] * 210);
+        var targetH = Math.round(LEVEL_RATIO[level] * 220);
         bar.dataset.h = String(targetH);
-        bar.setAttribute('fill-opacity', level === 'High' ? '0.96' : level === 'Medium' ? '0.78' : '0.48');
-        bar.setAttribute('d', rectToSampledPath(x, 315 - targetH, w, targetH));
+        bar.setAttribute('fill-opacity', level === 'High' ? '0.96' : level === 'Medium' ? '0.78' : '0.52');
+        bar.setAttribute('d', rectToSampledPath(x, 420 - targetH, w, targetH));
       }
 
       function animateBarsToCircle(areas) {
@@ -3001,9 +3060,13 @@
           if (reduced) { resolve(); return; }
 
           var baseline = document.getElementById('morphBaseline');
-          var cx = 300, cy = 200, rIn = 94, maxThick = 74;
+          var coreG = document.getElementById('morphRevealCore');
+          var ringsG = document.getElementById('morphRevealRings');
+          var overlay = document.getElementById('assessOverlay');
+
+          // Exact outer-ring geometry matching buildWheelDom() so the handoff is pixel-identical
+          var cx = 300, cy = 300, rIn = 158, rMax = 224;
           var wedgeSpan = 360 / 16;
-          var gap = 1.6;
 
           var barSpecs = areas.map(function (area, i) {
             var bar = document.getElementById('morphBar-' + i);
@@ -3012,25 +3075,37 @@
             var h = parseFloat(bar.dataset.h);
             var startPts = [];
             var steps = 8;
-            for (var s = 0; s <= steps; s++) startPts.push([x + (w * s) / steps, 315 - h]);
-            for (var t = steps; t >= 0; t--) startPts.push([x + (w * t) / steps, 315]);
+            for (var s = 0; s <= steps; s++) startPts.push([x + (w * s) / steps, 420 - h]);
+            for (var t = steps; t >= 0; t--) startPts.push([x + (w * t) / steps, 420]);
 
-            var degStart = -90 + i * wedgeSpan + gap / 2;
-            var degEnd = -90 + (i + 1) * wedgeSpan - gap / 2;
-            var rOut = rIn + Math.round(LEVEL_RATIO[area.level] * maxThick);
+            var degStart = -90 + i * wedgeSpan + 1.1;
+            var degEnd = -90 + (i + 1) * wedgeSpan - 1.1;
+            var rOut = rIn + Math.round(LEVEL_RATIO[area.level] * (rMax - rIn));
             var endPts = arcToSampledPoints(cx, cy, rIn, rOut, degStart, degEnd);
             return { el: bar, startPts: startPts, endPts: endPts };
           });
 
-          var duration = 880;
+          if (overlay) overlay.classList.add('fading');
+
+          var duration = 960;
           var startTime = performance.now();
 
           function frame(now) {
             var rawT = Math.min(1, (now - startTime) / duration);
-            // Smooth cubic-bezier-like easeInOutCubic
             var t = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
 
-            if (baseline) baseline.setAttribute('opacity', String(Math.max(0, 1 - t * 2.4)));
+            if (baseline) baseline.setAttribute('opacity', String(Math.max(0, 1 - t * 2.6)));
+
+            // Reveal inner pillars, center hub & orbit rings smoothly in the second half of the wrap
+            var coreT = Math.max(0, Math.min(1, (rawT - 0.48) / 0.52));
+            var coreEase = 1 - Math.pow(1 - coreT, 3);
+            if (coreG) {
+              coreG.setAttribute('opacity', coreEase.toFixed(3));
+              coreG.style.transform = 'scale(' + (0.76 + 0.24 * coreEase).toFixed(3) + ')';
+            }
+            if (ringsG) {
+              ringsG.setAttribute('opacity', coreEase.toFixed(3));
+            }
 
             barSpecs.forEach(function (spec) {
               var cur = spec.startPts.map(function (p, idx) {
@@ -3038,12 +3113,13 @@
                 return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
               });
               spec.el.setAttribute('d', pointsToPath(cur));
+              spec.el.setAttribute('stroke-opacity', String(Math.max(0, 1 - t)));
             });
 
             if (rawT < 1) {
               requestAnimationFrame(frame);
             } else {
-              setTimeout(resolve, 180);
+              resolve();
             }
           }
 
@@ -3052,9 +3128,16 @@
       }
 
       async function runLiveAssessment() {
-        showScreen('loading');
+        var dash = document.getElementById('dashboardScreen');
+        var overlay = document.getElementById('assessOverlay');
+        showScreen('dashboard');
+        dash.classList.remove('mode-metric');
+        dash.classList.add('is-assessing');
+        overlay.classList.remove('hidden', 'fading');
+
         initMorphBarChart();
-        document.getElementById('loadingTitle').textContent = 'Assessing ' + activePlatformOrigin.replace(/^https:\/\//, '');
+        document.getElementById('loadingTitle').textContent = 'Assessing your platform';
+        document.getElementById('loadingStatus').textContent = 'Starting assessment...';
         document.getElementById('loadingProgressFill').style.width = '0%';
 
         var cache = {};
@@ -3062,7 +3145,8 @@
 
         for (var i = 0; i < AREAS_DEF.length; i++) {
           var def = AREAS_DEF[i];
-          document.getElementById('loadingStatus').textContent = (i + 1) + ' / 16 · ' + def.name + ' (' + def.apiLabel.split(',')[0] + ')';
+          document.getElementById('loadingStatus').textContent = (i + 1) + ' of 16 · ' + def.name;
+          logDebug('Assessing ' + def.name + ' (' + def.apiLabel + ')');
           try {
             var areaResult = await assessAreaLive(def, cache);
             results.push(areaResult);
@@ -3078,7 +3162,7 @@
           }
         }
 
-        document.getElementById('loadingStatus').textContent = 'Wrapping optimization wheel...';
+        document.getElementById('loadingStatus').textContent = 'Building your optimization wheel...';
         await animateBarsToCircle(results);
         finishAssessment(results, activePlatformOrigin.replace(/^https:\/\//, ''));
       }
@@ -3105,9 +3189,33 @@
 
         navState = { view: 'overview', pillarId: null, areaId: null, metricId: null };
         currentWheelAngle = 0;
-        showScreen('dashboard');
+
+        // FLIP transition: capture centered wheel rect, switch to 2-column dashboard, glide seamlessly to left
+        var dash = document.getElementById('dashboardScreen');
+        var overlay = document.getElementById('assessOverlay');
+        var viewport = document.getElementById('wheelViewport');
+        var beforeRect = viewport.getBoundingClientRect();
+
+        overlay.classList.add('hidden');
+        overlay.classList.remove('fading');
+        dash.classList.remove('is-assessing');
+
         buildWheelDom();
         renderDashboard();
+
+        var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (!reduced && beforeRect.width > 0) {
+          var afterRect = viewport.getBoundingClientRect();
+          var dx = beforeRect.left - afterRect.left;
+          var dy = beforeRect.top - afterRect.top;
+          if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+            viewport.style.transition = 'none';
+            viewport.style.transform = 'translate(' + dx.toFixed(1) + 'px, ' + dy.toFixed(1) + 'px)';
+            void viewport.offsetWidth;
+            viewport.style.transition = '';
+            viewport.style.transform = '';
+          }
+        }
       }
 
       /* =========================================================================
@@ -3443,6 +3551,7 @@
 
       function renderDashboard() {
         if (!assessmentData) return;
+        document.getElementById('dashboardScreen').classList.toggle('mode-metric', navState.view === 'metric');
         renderWheel();
         renderMetricSpotlight();
         renderDetailPanel();
@@ -3462,13 +3571,6 @@
         var valToneCls = metric.tone === 'good' ? 'val-good' : metric.tone === 'mid' ? 'val-mid' : metric.tone === 'low' ? 'val-low' : '';
         var valLenCls = String(metric.value).length > 7 ? ' val-long' : '';
 
-        // Wavy glowing electric border SVG matching Screenshot 4
-        var wavySvg =
-          '<svg class="spotlight-border-svg" viewBox="0 0 470 250" preserveAspectRatio="none">' +
-            '<defs><filter id="glowLine"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>' +
-            '<path d="M16,10 Q40,6 64,11 T112,9 T160,11 T208,8 T256,11 T304,9 T352,11 T400,8 T454,12 Q462,40 459,75 T461,135 T458,195 T454,238 Q420,243 380,238 T300,241 T220,238 T140,241 T60,238 T14,236 Q8,200 11,160 T9,100 T12,45 Z" fill="none" stroke="#D5A6FF" stroke-width="2.5" filter="url(#glowLine)"/>' +
-          '</svg>';
-
         var ringsSvg =
           '<svg class="spotlight-rings" viewBox="0 0 240 240">' +
             '<circle cx="120" cy="120" r="46" fill="none" stroke="#FFFFFF" stroke-width="1"/>' +
@@ -3478,7 +3580,7 @@
 
         el.innerHTML =
           '<div class="spotlight-box">' +
-            wavySvg + ringsSvg +
+            ringsSvg +
             '<div>' +
               '<h3 class="spotlight-name">' + escapeHtml(metric.name) + '</h3>' +
               '<span class="spotlight-area-pill">' + escapeHtml(area.name) + ': ' + escapeHtml(area.level.toUpperCase()) + '</span>' +
@@ -3688,7 +3790,6 @@
          ========================================================================= */
       function showScreen(name) {
         document.getElementById('connectScreen').classList.toggle('hidden', name !== 'connect');
-        document.getElementById('loadingScreen').classList.toggle('hidden', name !== 'loading');
         document.getElementById('dashboardScreen').classList.toggle('hidden', name !== 'dashboard');
       }
 
@@ -3704,18 +3805,24 @@
         el.classList.add('hidden');
       }
 
+      function getPrimaryCtaLabel() {
+        if (authMode === 'manual') return 'Analyze with Token';
+        return isDoceboContext ? 'Analyze your platform' : 'Connect to Docebo';
+      }
+
       function setConnectBusy(busy) {
         var btn = document.getElementById('btnConnect');
         btn.disabled = busy;
-        btn.textContent = busy ? 'Connecting...' : (authMode === 'manual' ? 'Analyze with Token' : 'Connect to Docebo');
+        btn.textContent = busy ? (isDoceboContext ? 'Analyzing...' : 'Connecting...') : getPrimaryCtaLabel();
       }
 
       function applyAuthModeUi() {
         var isManual = authMode === 'manual';
+        document.getElementById('platformFieldGroup').classList.toggle('hidden', isDoceboContext && Boolean(detectedPlatform));
         document.getElementById('clientIdGroup').classList.toggle('hidden', isManual || (isDoceboContext && Boolean(paramClientId)));
         document.getElementById('manualTokenGroup').classList.toggle('hidden', !isManual);
-        document.getElementById('btnConnect').textContent = isManual ? 'Analyze with Token' : 'Connect to Docebo';
-        document.getElementById('btnToggleAuthMode').textContent = isManual ? 'Use Connect popup instead' : 'Paste a token instead';
+        document.getElementById('btnConnect').textContent = getPrimaryCtaLabel();
+        document.getElementById('btnToggleAuthMode').textContent = isManual ? (isDoceboContext ? 'Use one-click Analyze instead' : 'Use Connect popup instead') : 'Paste a token instead';
       }
 
       function init() {
